@@ -30,6 +30,26 @@ status=0
 TIMINGS="$OUT/timings.tsv"; STEP_START=$SECONDS
 timing() { printf '%s\t%s\n' "$1" "$((SECONDS - STEP_START))" >> "$TIMINGS"; STEP_START=$SECONDS; }
 
+# Opt-in, pull requests only: an AI read of the changed lines for what rules miss (missing permission
+# checks, unvalidated input, weakened settings). Advice for the reviewer; never blocks, never enters SonarQube.
+# It runs before the report, which shows its most serious items in an AI Change Review section. A review
+# left in OUT by an earlier build of this workspace must not be taken for this one's.
+rm -f "$OUT/ai-change-review.json" "$OUT/ai-change-review.md"
+CHANGE_REVIEW=()
+if [ "${SDT_AI_DIFF_REVIEW:-0}" = 1 ] && [ -n "${PR_ID:-}" ] && [ -n "${PR_BASE:-}" ]; then
+  DIFF_EP_ARGS=()
+  [ -s "$OUT/sdt/endpoints.json" ] && DIFF_EP_ARGS=(--endpoints "$OUT/sdt/endpoints.json")
+  # Remembered per repository under $SDT_STATE_DIR: a file whose change is unchanged since the last
+  # scan keeps its earlier review instead of being asked again (the model words it differently each time).
+  DIFF_PROJECT=$(cat "$OUT/sonar-project-key" 2>/dev/null || true)
+  timeout "$(( ${SDT_CODEX_BUDGET:-600} + 120 ))" python3 "$SDT_HOME/tools/sdt_review_diff.py" --src-root "$SRC" \
+    --base "origin/$PR_BASE" "${DIFF_EP_ARGS[@]}" --out "$OUT/ai-change-review.json" --markdown "$OUT/ai-change-review.md" \
+    --project-key "${DIFF_PROJECT:-${WORKSPACE_NAME:-}_${REPO_SLUG:-repository}}" --scope "pr-$PR_ID" \
+    --budget "${SDT_CODEX_BUDGET:-600}" || log "AI change review skipped (error or timeout)"
+  timing ai-change-review
+  [ -s "$OUT/ai-change-review.json" ] && CHANGE_REVIEW=(--ai-change-review "$OUT/ai-change-review.json")
+fi
+
 # The SAST report reads SonarQube, so it shows each hotspot's review state and assignee.
 TRIAGE=()
 KEV_ARG=()
@@ -81,12 +101,13 @@ if [ -f "$OUT/sonar-project-key" ] && [ -n "${SONAR_TOKEN:-}" ]; then
   python3 "$SDT_HOME/tools/sdt_to_docx.py" --sonar-url "$SONAR_HOST_URL" --project-key "$(cat "$OUT/sonar-project-key")" \
     "${SCOPE[@]}" --findings "$REPORT_FINDINGS" --src-root "$SRC" \
     --repository "$WORKSPACE_NAME/$REPO_SLUG" --scope-url "${SCOPE_URL:-}" \
-    --commit "$COMMIT" "${TRIAGE[@]}" "${KEV_ARG[@]}" --out "$REPORT_DOCX" || { log "DOCX report failed"; status=1; }
+    --commit "$COMMIT" "${TRIAGE[@]}" "${KEV_ARG[@]}" "${CHANGE_REVIEW[@]}" --out "$REPORT_DOCX" \
+    || { log "DOCX report failed"; status=1; }
 else
   # SonarQube was not reached (stage failed): report straight from the SDT findings.
   python3 "$SDT_HOME/tools/sdt_to_docx.py" --findings "$OUT/sdt/findings.json" --src-root "$SRC" \
     --repository "$WORKSPACE_NAME/$REPO_SLUG" --project-name "$REPO_SLUG" --scope-url "${SCOPE_URL:-}" \
-    --commit "$COMMIT" "${KEV_ARG[@]}" --out "$REPORT_DOCX" || { log "DOCX report failed"; status=1; }
+    --commit "$COMMIT" "${KEV_ARG[@]}" "${CHANGE_REVIEW[@]}" --out "$REPORT_DOCX" || { log "DOCX report failed"; status=1; }
 fi
 timing report
 
@@ -113,21 +134,6 @@ if [ -n "${PR_ID:-}" ] && [ -n "${PR_BASE:-}" ] && [ "${SDT_PR_BASE_REPORT:-0}" 
     || log "target branch report failed (the pull request report is complete)"
   rm -rf "$BASE_TREE"
   timing target-branch-report
-fi
-
-# Opt-in, pull requests only: an AI read of the changed lines for what rules miss (missing permission
-# checks, unvalidated input, weakened settings). Advice for the reviewer; never blocks, never enters SonarQube.
-if [ "${SDT_AI_DIFF_REVIEW:-0}" = 1 ] && [ -n "${PR_ID:-}" ] && [ -n "${PR_BASE:-}" ]; then
-  DIFF_EP_ARGS=()
-  [ -s "$OUT/sdt/endpoints.json" ] && DIFF_EP_ARGS=(--endpoints "$OUT/sdt/endpoints.json")
-  # Remembered per repository under $SDT_STATE_DIR: a file whose change is unchanged since the last
-  # scan keeps its earlier review instead of being asked again (the model words it differently each time).
-  DIFF_PROJECT=$(cat "$OUT/sonar-project-key" 2>/dev/null || true)
-  timeout "$(( ${SDT_CODEX_BUDGET:-600} + 120 ))" python3 "$SDT_HOME/tools/sdt_review_diff.py" --src-root "$SRC" \
-    --base "origin/$PR_BASE" "${DIFF_EP_ARGS[@]}" --out "$OUT/ai-change-review.json" --markdown "$OUT/ai-change-review.md" \
-    --project-key "${DIFF_PROJECT:-${WORKSPACE_NAME:-}_${REPO_SLUG:-repository}}" --scope "pr-$PR_ID" \
-    --budget "${SDT_CODEX_BUDGET:-600}" || log "AI change review skipped (error or timeout)"
-  timing ai-change-review
 fi
 
 if [ -n "${HISTORY:-}" ]; then

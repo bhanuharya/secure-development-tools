@@ -28,6 +28,7 @@ leaves Needs a Decision, Fix First and the Review Notes.
 |---|---|
 | Cover | Logo (when supplied), scope link, metadata (scanners, totals, coverage gaps), Executive Summary (it opens with a summary of actions and at most five Top risks lines), Findings Summary, Changes Since Previous Scan, contents (a Word TOC field with clickable entries) |
 | Fix First | The open P1 and P2 code, secret and configuration findings grouped into actions (one rule, or one merged set, in one file at one priority; routes listed), most urgent first, with the impact, what to do and what set the priority (Why); then a Dependency upgrades table of the P1 and P2 upgrade actions |
+| AI Change Review | Pull request reports with `--ai-change-review` only: the most serious items of the AI change review (see Change review below), not verified and outside the priorities, the gate and SonarQube. On the cover too (one row and one Executive Summary line) |
 | 1. Code Security | Per rule: severity, type, status, assignee, risk, then the findings with their assessment (see layout below), then the recommendation for the findings not assessed as false positives |
 | 2. Secret Leaks | Grouped by secret type and file (gitleaks and SonarQube reports of the same file collapse); still-in-code first, Firebase/Google client keys last ("restrict, don't rotate") |
 | 3. Dependencies & Configuration | Upgrade actions first (see Dependency upgrade actions below), then one row per vulnerable package with all its advisories and one **Upgrade To** version (the lowest release that fixes all of them), reachability; Trivy configuration checks |
@@ -210,9 +211,19 @@ counts what was left for a person, by reason.
 changed lines of the pull request, with a few lines around them, are read by the model for security problems
 that rules do not find: a route without a permission check, a record fetched by id without an owner check, a
 validation removed, a secret logged, a setting weakened. The result is `ai-change-review.md` (and `.json`) next
-to the report. Every item points at a line the change added and says what to verify; it never blocks the build
+to the report. Every item points at a line the change added, names what data the abuse reaches (`data_exposed`:
+credentials, financial, personal, internal or none) and says what to verify; it never blocks the build
 and never enters SonarQube. Tests, lock files and non-code files are not sent, secret values are redacted, and
 files beyond the per-review limit are named as unread rather than silently skipped.
+The pull request's report (`--ai-change-review ai-change-review.json`, which `reports.sh` passes) shows the
+serious part of it in an **AI Change Review** section after Fix First: items at high severity, and medium ones about
+access control (`bola-idor`, `bfla-authz`, `tenant-isolation`) or about credentials, financial or personal data.
+Items that describe one problem (the same kind of abuse at the same place, or under titles that share most of
+their words, such as a handler and the service it calls) are one item, the other places listed under Also at.
+Items in a file the review read only in part are left out: the model did not see all of that change, and those
+were the least reliable. At most five are shown, most severe and most sensitive data first; the section counts
+what it left out and points to `ai-change-review.md` for the rest. When nothing qualifies it says so, so a
+reader can tell a quiet review from one that did not run (then there is no section).
 A rescan reads the same: each file's review is remembered per repository (under `$SDT_STATE_DIR/ai-change-review/`,
 or `SDT_DIFF_REVIEW_MEMORY`), and a file whose change, context, model and reasoning depth are the same as in an
 earlier review is not sent again; its earlier items are reused word for word. A file the pull request changed since

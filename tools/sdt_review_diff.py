@@ -59,13 +59,15 @@ ABUSE_CLASSES = (
     "injection-or-ssrf",
     "other",
 )
+# What the abuse reads or changes, so a report can put personal and financial data first.
+DATA_EXPOSED = ("credentials", "financial", "personal", "internal", "none")
 MAX_TEXT = 500
 CONTEXT = 12            # unchanged lines shown around each change
 MAX_FILE_LINES = 400    # of numbered diff per file; a larger change is cut and reported as partial
 MAX_CALL_CHARS = 28000  # of numbered diff + context per Codex call
 MAX_CALLEE_SNIPPETS = 4
 MAX_CALLEE_LINES = 30
-PROMPT_VERSION = "1"    # part of every remembered review: change it when the prompt or context changes
+PROMPT_VERSION = "2"    # part of every remembered review: change it when the prompt or context changes
 MEMORY_DAYS = 90        # a remembered review not used for this long is dropped
 MAX_CARRIED = 10        # earlier problems shown to the model when a file changed
 
@@ -102,7 +104,7 @@ RESPONSE_SCHEMA = {
     "type": "object", "additionalProperties": False, "required": ["findings"],
     "properties": {"findings": {"type": "array", "items": {
         "type": "object", "additionalProperties": False,
-        "required": ["path", "line", "title", "severity", "confidence", "abuse_class",
+        "required": ["path", "line", "title", "severity", "confidence", "abuse_class", "data_exposed",
                      "attack_scenario", "evidence", "check", "fix"],
         "properties": {
             "path": {"type": "string"},
@@ -111,6 +113,7 @@ RESPONSE_SCHEMA = {
             "severity": {"type": "string", "enum": list(SEVERITIES)},
             "confidence": {"type": "string", "enum": list(CONFIDENCE)},
             "abuse_class": {"type": "string", "enum": list(ABUSE_CLASSES)},
+            "data_exposed": {"type": "string", "enum": list(DATA_EXPOSED)},
             "attack_scenario": {"type": "string"},
             "evidence": {"type": "string"},
             "check": {"type": "string"},
@@ -464,6 +467,9 @@ Rules:
 - Report a problem only when the code and context shown concretely support an exploitable scenario.
   No style, naming, performance or test remarks, and nothing a linter would say. An empty list is a good answer.
 - abuse_class: one of [{classes}].
+- data_exposed: what the abuse reads or changes. credentials (passwords, tokens, keys), financial (balances, holdings,
+  transactions, account numbers), personal (names, contact details, identity numbers, addresses), internal
+  (non-public business data), or none.
 - attack_scenario: one or two concrete sentences describing the step-by-step abuse (who sends what request/sequence and what unauthorized state results).
 - evidence: one or two sentences naming the lines and identifiers that show the problem.
 - check: the ONE thing the reviewer verifies to confirm or dismiss it (name the file or function).
@@ -516,6 +522,7 @@ def validate(answer: object, added: dict[str, set[int]]) -> list[dict]:
         abuse_class = str(item.get("abuse_class") or "").strip().lower()
         if abuse_class not in ABUSE_CLASSES:
             abuse_class = ""
+        data_exposed = str(item.get("data_exposed") or "").strip().lower()
         if clean["title"] and clean["evidence"]:
             entry = {
                 "path": path, "line": line,
@@ -525,6 +532,8 @@ def validate(answer: object, added: dict[str, set[int]]) -> list[dict]:
             }
             if abuse_class:
                 entry["abuse_class"] = abuse_class
+            if data_exposed in DATA_EXPOSED:
+                entry["data_exposed"] = data_exposed
             if clean["attack_scenario"]:
                 entry["attack_scenario"] = clean["attack_scenario"]
             out.append(entry)
@@ -797,6 +806,8 @@ def markdown(report: dict, base: str, skipped: int, over_limit: int = 0) -> str:
                   f"- **Where:** `{f['path']}:{f['line']}`",
                   f"- **Severity:** {f['severity']} (confidence {f['confidence']})"
                   + (" · verified" if f.get("verified") else "")]
+        if f.get("data_exposed") and f["data_exposed"] != "none":
+            lines.append(f"- **Data:** {f['data_exposed']}")
         if f.get("attack_scenario"):
             lines.append(f"- **Attack scenario:** {f['attack_scenario']}")
         lines += [f"- **Evidence:** {f['evidence']}", f"- **Check:** {f['check']}", f"- **Fix:** {f['fix']}", ""]

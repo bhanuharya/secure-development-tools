@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-02
+
+- The pull request report has an **AI Change Review** section after Fix First (with `SDT_AI_DIFF_REVIEW=1`): the
+  change review's items at high severity, and medium ones about access control or about credentials, financial or
+  personal data, one item per problem, at most five, marked as not verified and kept out of the priorities, the
+  gate and SonarQube. Items from files the review read only in part stay in `ai-change-review.md`. The cover and
+  Executive Summary give the count. The change review now runs before the report instead of after it.
+- The change review names what data each problem reaches (`data_exposed`). Its prompt changed, so each file is
+  asked once more instead of being taken from the remembered reviews.
+
 ## 2026-11-27
 
 - A pull request scan gives two reports: the pull request's changes (as before) and its whole source branch, scanned
