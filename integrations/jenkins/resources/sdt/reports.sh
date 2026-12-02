@@ -30,22 +30,33 @@ status=0
 TIMINGS="$OUT/timings.tsv"; STEP_START=$SECONDS
 timing() { printf '%s\t%s\n' "$1" "$((SECONDS - STEP_START))" >> "$TIMINGS"; STEP_START=$SECONDS; }
 
-# Opt-in, pull requests only: an AI read of the changed lines for what rules miss (missing permission
-# checks, unvalidated input, weakened settings). Advice for the reviewer; never blocks, never enters SonarQube.
-# It runs before the report, which shows its most serious items in an AI Change Review section. A review
-# left in OUT by an earlier build of this workspace must not be taken for this one's.
+# Opt-in AI read of the code for what rules miss (missing permission or owner checks, unvalidated input,
+# weakened settings). Advice for the reviewer; never blocks, never enters SonarQube. It runs before the report,
+# which shows its most serious items in an AI Change Review (pull request) or AI Code Review (branch) section.
+#  - SDT_AI_DIFF_REVIEW=1, pull requests: the changed lines against the target branch.
+#  - SDT_AI_BRANCH_REVIEW=1, branch scans (also a pull request's source branch report): every code file of the
+#    branch, highest-risk first, up to SDT_AI_BRANCH_MAX_FILES, within SDT_AI_BRANCH_BUDGET seconds.
+# Remembered per repository under $SDT_STATE_DIR: a file whose code is unchanged since the last scan keeps its
+# earlier review instead of being asked again, so a rescan of a branch sends only the files that changed.
+# A review left in OUT by an earlier build of this workspace must not be taken for this one's.
 rm -f "$OUT/ai-change-review.json" "$OUT/ai-change-review.md"
 CHANGE_REVIEW=()
+REVIEW_ARGS=()
+REVIEW_BUDGET="${SDT_CODEX_BUDGET:-600}"
 if [ "${SDT_AI_DIFF_REVIEW:-0}" = 1 ] && [ -n "${PR_ID:-}" ] && [ -n "${PR_BASE:-}" ]; then
+  REVIEW_ARGS=(--base "origin/$PR_BASE" --scope "pr-$PR_ID")
+elif [ "${SDT_AI_BRANCH_REVIEW:-0}" = 1 ] && [ -z "${PR_ID:-}" ]; then
+  REVIEW_BUDGET="${SDT_AI_BRANCH_BUDGET:-900}"
+  REVIEW_ARGS=(--whole-branch --scope "branch-${BRANCH:-main}" --max-files "${SDT_AI_BRANCH_MAX_FILES:-100}")
+fi
+if [ ${#REVIEW_ARGS[@]} -gt 0 ]; then
   DIFF_EP_ARGS=()
   [ -s "$OUT/sdt/endpoints.json" ] && DIFF_EP_ARGS=(--endpoints "$OUT/sdt/endpoints.json")
-  # Remembered per repository under $SDT_STATE_DIR: a file whose change is unchanged since the last
-  # scan keeps its earlier review instead of being asked again (the model words it differently each time).
   DIFF_PROJECT=$(cat "$OUT/sonar-project-key" 2>/dev/null || true)
-  timeout "$(( ${SDT_CODEX_BUDGET:-600} + 120 ))" python3 "$SDT_HOME/tools/sdt_review_diff.py" --src-root "$SRC" \
-    --base "origin/$PR_BASE" "${DIFF_EP_ARGS[@]}" --out "$OUT/ai-change-review.json" --markdown "$OUT/ai-change-review.md" \
-    --project-key "${DIFF_PROJECT:-${WORKSPACE_NAME:-}_${REPO_SLUG:-repository}}" --scope "pr-$PR_ID" \
-    --budget "${SDT_CODEX_BUDGET:-600}" || log "AI change review skipped (error or timeout)"
+  timeout "$(( REVIEW_BUDGET + 120 ))" python3 "$SDT_HOME/tools/sdt_review_diff.py" --src-root "$SRC" \
+    "${REVIEW_ARGS[@]}" "${DIFF_EP_ARGS[@]}" --out "$OUT/ai-change-review.json" --markdown "$OUT/ai-change-review.md" \
+    --project-key "${DIFF_PROJECT:-${WORKSPACE_NAME:-}_${REPO_SLUG:-repository}}" \
+    --budget "$REVIEW_BUDGET" || log "AI review of the code skipped (error or timeout)"
   timing ai-change-review
   [ -s "$OUT/ai-change-review.json" ] && CHANGE_REVIEW=(--ai-change-review "$OUT/ai-change-review.json")
 fi

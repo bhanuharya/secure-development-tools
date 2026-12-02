@@ -404,6 +404,48 @@ class TestReviewMemory(unittest.TestCase):
         self.assertIn("- **Data:** financial", md)
         self.assertEqual(md.count("- **Data:**"), 1)
 
+    def test_whole_branch_reads_every_file_and_asks_about_the_code(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            run = lambda *a: subprocess.run(["git", "-C", tmp, *a], check=True, capture_output=True, text=True)
+            run("init", "-q")
+            (repo / "routes").mkdir()
+            (repo / "routes" / "report.js").write_text("router.get('/reports/:id', auth, showReport)\nmodule.exports = router\n")
+            (repo / "README.md").write_text("docs\n")
+            (repo / "report_test.go").write_text("package x\n")
+            run("add", ".")
+            run("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "one")
+            changed, diffs = sdt_review_diff.read_change(repo, "", whole=True)
+            self.assertEqual(sorted(changed), ["README.md", "report_test.go", "routes/report.js"])
+            self.assertEqual(list(diffs), ["routes/report.js"])  # tests and docs are not sent
+            _, added, _ = sdt_review_diff.numbered_diff(diffs["routes/report.js"])
+            self.assertEqual(added, {1, 2})  # every line of the file is under review
+            with self.assertRaises(RuntimeError):
+                sdt_review_diff.read_change(repo, "--output=x", whole=False)
+
+        prompts = []
+
+        def call(codex, model, prompt, timeout, schema):
+            prompts.append(prompt)
+            return {"findings": []}
+
+        report = sdt_review_diff.review({"routes/report.js": SAMPLE_DIFF}, "codex", "m", per_call_timeout=30,
+                                        budget=300, call=call, whole=True)
+        self.assertEqual(report["mode"], "branch")
+        self.assertIn("auditing the code of one branch", prompts[0])
+        self.assertNotIn("this\nchange INTRODUCES", prompts[0])
+        pr = sdt_review_diff.review({"routes/report.js": SAMPLE_DIFF}, "codex", "m", per_call_timeout=30,
+                                    budget=300, call=call)
+        self.assertEqual(pr["mode"], "pull-request")
+        self.assertNotEqual(sdt_review_diff.review_key("m", "low", "a.js", "t", "c"),
+                            sdt_review_diff.review_key("m", "low", "a.js", "t", "c", whole=True))
+        md = sdt_review_diff.markdown(report, "", 2, over_limit=1)
+        self.assertTrue(md.startswith("# AI review of this branch (advisory)"))
+        self.assertIn("read 1 code files of this branch and reported 0", md)
+        self.assertIn("1 more code files were NOT read: the branch is larger", md)
+        self.assertIn("No security problems were found in the code read.", md)
+
 
 if __name__ == "__main__":
     unittest.main()
