@@ -85,3 +85,20 @@ def test_branch_scan_writes_no_target_branch_report(tmp_path):
     done, out, calls = scan(tmp_path, PR_ID="", BRANCH="main", SDT_PR_BASE_REPORT="1")
     assert done.returncode == 0, done.stderr
     assert not (out / "target-branch").exists() and str(out / "base" / "findings.json") not in calls
+
+
+def test_change_review_runs_before_the_report_and_is_passed_to_it(tmp_path):
+    """The AI change review feeds the pull request report's AI Change Review section, so it runs first; a
+    review left in OUT by an earlier build never reaches a report of this one."""
+    done, out, calls = scan(tmp_path, SDT_AI_DIFF_REVIEW="1")
+    assert done.returncode == 0, done.stdout + done.stderr
+    lines = calls.splitlines()
+    review = next(i for i, line in enumerate(lines) if "sdt_review_diff.py" in line)
+    report = next(i for i, line in enumerate(lines) if "sdt_to_docx.py" in line and "PR 42" in line)
+    assert review < report
+    assert f"--ai-change-review {out / 'ai-change-review.json'}" in lines[report]
+
+    (out / "ai-change-review.json").write_text('{"findings": []}\n', encoding="utf-8")  # an earlier build's
+    done, out, calls = scan(tmp_path)
+    assert done.returncode == 0 and "sdt_review_diff.py" not in calls and "--ai-change-review" not in calls
+    assert not (out / "ai-change-review.json").exists()

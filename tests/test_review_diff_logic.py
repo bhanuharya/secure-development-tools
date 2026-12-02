@@ -385,6 +385,25 @@ class TestReviewMemory(unittest.TestCase):
                          Path("/state/ai-change-review/ws_my_repo.json"))
         self.assertEqual(sdt_review_diff.default_memory_path("x", {"SDT_DIFF_REVIEW_MEMORY": "/m.json"}), Path("/m.json"))
 
+    def test_data_exposed_is_asked_for_and_kept_when_valid(self):
+        schema = sdt_review_diff.RESPONSE_SCHEMA["properties"]["findings"]["items"]
+        self.assertIn("data_exposed", schema["required"])
+        self.assertEqual(schema["properties"]["data_exposed"]["enum"], list(sdt_review_diff.DATA_EXPOSED))
+        self.assertIn("data_exposed:", sdt_review_diff.build_prompt([("routes/report.js", "+ 9 | x")]))
+        base = {"path": "routes/report.js", "line": 9, "title": "Owner check removed", "severity": "high",
+                "confidence": "high", "abuse_class": "bola-idor", "evidence": "Line 9 drops owner.",
+                "check": "c", "fix": "f"}
+        kept = sdt_review_diff.validate({"findings": [{**base, "data_exposed": "Financial"},
+                                                      {**base, "line": 8, "data_exposed": "secret sauce"}]},
+                                        {"routes/report.js": {8, 9}})
+        self.assertEqual(kept[0]["data_exposed"], "financial")
+        self.assertNotIn("data_exposed", kept[1])  # an unknown value is dropped, the finding kept
+        report = {"model": "m", "files_reviewed": ["routes/report.js"], "files_partial": [], "stopped": "",
+                  "findings": kept}
+        md = sdt_review_diff.markdown(report, "origin/main", 0)
+        self.assertIn("- **Data:** financial", md)
+        self.assertEqual(md.count("- **Data:**"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
