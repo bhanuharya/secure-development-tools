@@ -157,11 +157,19 @@ its comment links the build artifact instead. `SDT_PR_REPORT_UPLOAD=0` turns the
 A pull request's report lists only what the pull request adds, so it is often short. The same build therefore
 also scans the **whole source branch**, exactly as a branch scan of it would (its own SonarQube branch analysis,
 report history and review decisions), and writes that branch's report to `out/source-branch/SAST Report - <repo> -
-<time>.docx`. A pull request build gives two reports: the full source branch, and the pull request's changes. The
-source branch report is uploaded and linked next to the pull request's report (in Downloads as `SAST Report - <repo>
-- PR <id> - source branch - <time>.docx`), and replaced with it by the next scan. Its quality gate does not decide
-the build; a failure marks the build unstable. It roughly doubles the build's time; `SDT_PR_SOURCE_REPORT=0` turns
-it off. A merged pull request (`merge_commit`) never gets one: its source branch may be gone.
+<time>.docx`. Its quality gate does not decide the build; a failure marks the build unstable. It roughly doubles
+the build's time; `SDT_PR_SOURCE_REPORT=0` turns it off. A merged pull request (`merge_commit`) never gets one: its
+source branch may be gone.
+
+A pull request build gives **one report**: the source branch report starts with a **Pull Request #<id>** section
+(after the cover) that lists what the pull request adds against its target branch, one row per finding with its
+priority and place, its quality gate and the AI change review's count; the rest is the whole branch. The pull
+request's own report writes `out/pull-request-changes.json` (rules, places, packages and priorities; no code, no
+secret values) for it. That report is named `SAST Report - <repo> - PR <id> - <time>.docx` and takes the pull
+request report's place in `out/`, so the comment, Downloads and the reports repository link it; the pull request's
+own report is kept as a build artifact in `out/pull-request-only/`. When the source branch report fails, the pull
+request's own report stays the report. `SDT_PR_ONE_REPORT=0` gives the two reports as before (the source branch one
+uploaded next to the pull request's as `SAST Report - <repo> - PR <id> - source branch - <time>.docx`).
 
 The target branch is still scanned for the baseline (what already exists there is not new). With
 `SDT_PR_BASE_REPORT=1` that scan is reported too, as a **target branch report** (`out/target-branch/SAST Report -

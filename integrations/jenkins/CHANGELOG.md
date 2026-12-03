@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-03
+
+- A pull request scan gives one report instead of two: the whole source branch's report, starting with a
+  **Pull Request #<id>** section that lists what the pull request adds (priority, category, finding, place), its
+  quality gate and its AI change review. It is named and published as the pull request's report; the pull
+  request's own report stays a build artifact (`out/pull-request-only/`). `SDT_PR_ONE_REPORT=0` keeps two reports.
+- Without SonarQube, a pull request's report lists only what the pull request adds, as it does with SonarQube.
+
 ## 2026-12-02
 
 - The pull request report has an **AI Change Review** section after Fix First (with `SDT_AI_DIFF_REVIEW=1`): the
