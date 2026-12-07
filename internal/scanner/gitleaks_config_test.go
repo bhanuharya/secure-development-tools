@@ -243,3 +243,50 @@ func TestGitleaksDefaultsCutJHipsterPlaceholders(t *testing.T) {
 		t.Fatalf("findings with sdt defaults:\n%s\n\nwant:\n%s", got, want)
 	}
 }
+
+// generic-api-key needs 12 different characters from [A-Za-z0-9_.=-] to clear its
+// entropy floor, so short passwords and passwords with other punctuation in a
+// configuration file were never reported. sdt-config-password reports them, and
+// leaves the values generic-api-key covers to it: one finding per secret.
+func TestGitleaksDefaultsFindShortConfigPasswords(t *testing.T) {
+	t.Setenv("GITLEAKS_CONFIG", "")
+	root := writeTree(t, map[string]string{
+		"config/feed.toml": strings.Join([]string{
+			`feed_password = "` + fakeSecret("feed", 10) + `"`,
+			// Long random values: generic-api-key's, reported once.
+			`cache_auth = "` + fakeSecret("cache", 32) + `"`,
+			`db_password = "` + fakeSecret("db", 20) + `"`,
+		}, "\n") + "\n",
+		"src/main/resources/application.yml": strings.Join([]string{
+			"spring:",
+			"  datasource:",
+			`    password: "` + fakeSecret("ds", 8) + `#!"  # quoted, with punctuation`,
+			"security:",
+			"  client-secret: " + fakeSecret("client", 8),
+			// Not secrets: references, placeholders, flags, names of secrets kept elsewhere.
+			"  jwt-secret: ${JWT_SECRET}",
+			"  admin-password: changeit",
+			"  vault-password: !vault |",
+			"  mail-password: true",
+			"  api-secret: CLIENT_SECRET",
+			"  existingSecret: db-creds",
+			"  reset-password: resetPass1",
+			"  callback-secret: https://hooks.example.com/x",
+		}, "\n") + "\n",
+		".env.staging": "DB_PASSWORD=" + fakeSecret("env", 9) + "\n",
+		// Code is the code rules' job, not this rule's.
+		"src/Settings.java": `String password = "` + fakeSecret("java", 10) + `";` + "\n",
+	})
+	got := strings.Join(gitleaksHits(t, config.Defaults(), root), "\n")
+	want := strings.Join([]string{
+		"generic-api-key config/feed.toml",
+		"generic-api-key config/feed.toml",
+		"sdt-config-password .env.staging",
+		"sdt-config-password config/feed.toml",
+		"sdt-config-password src/main/resources/application.yml",
+		"sdt-config-password src/main/resources/application.yml",
+	}, "\n")
+	if got != want {
+		t.Fatalf("findings with sdt defaults:\n%s\n\nwant:\n%s", got, want)
+	}
+}

@@ -30,10 +30,12 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import hmac
 import html
 import json
 import os
 import re
+import subprocess
 import sys
 import urllib.parse
 import urllib.request
@@ -215,6 +217,7 @@ class SecretRow:
     severity: str
     status: str = "Open"
     match: str = ""  # the scanner's redacted match: the variable name, never the value (for its priority)
+    value_id: str = ""  # keyed digest of the value, only comparable within this run (see tag_secret_values)
 
 
 @dataclass
@@ -923,6 +926,8 @@ class SecretGroup:
     severity: str = "Info"
     client_key: bool = False  # a Firebase/Google client key: restrict it, do not rotate
     matches: set = field(default_factory=set)  # redacted matches (names, no values)
+    value_ids: set = field(default_factory=set)  # keyed digests of the values (SecretRow.value_id)
+    real_copy: str = ""  # a file outside tests, examples and documentation with the same value
     priority: sdt_priority.Priority | None = None
 
     @property
@@ -963,13 +968,73 @@ def group_secrets(rows: list[SecretRow], ctx: sdt_priority.Context | None = None
         group.statuses.add(r.status)
         if r.match:
             group.matches.add(r.match)
+        if r.value_id:
+            group.value_ids.add(r.value_id)
         group.severity = r.severity if group.count == 1 else _worse(group.severity, r.severity)
         group.client_key = kind == "gcp-api-key" and bool(FIREBASE_FILE.search(r.path or ""))
+    real = [g for g in groups.values() if g.value_ids and sdt_priority.place(g.path) != "not shipped"]
     for group in groups.values():
+        if group.value_ids and sdt_priority.place(group.path) == "not shipped":
+            group.real_copy = next((g.path for g in real if g.value_ids & group.value_ids), "")
         group.priority = sdt_priority.secret(group.kind, [group.path], group.client_key, ctx or sdt_priority.Context(),
-                                             sorted(group.matches))
+                                             sorted(group.matches), group.real_copy)
     return sorted(groups.values(), key=lambda g: (g.priority.rank, g.client_key, "Current code" not in g.places,
                                                   g.path, g.kind))
+
+
+# Compares secret values across files and history without keeping them: the key is random per run,
+# so a digest on a row cannot be checked against guesses once the process ends.
+_VALUE_KEY = os.urandom(32)
+_COMMIT = re.compile(r"^[0-9a-f]{7,40}$")
+
+
+def _secret_value(text: str, match: str) -> str:
+    """The value a redacted match ('key = "[REDACTED]"') stands for on its source line, or ''."""
+    if "[REDACTED]" not in match:
+        return ""
+    parts = [re.escape(part.strip()) for part in match.split("[REDACTED]")]
+    found = re.search(r"(\S+)".join(parts), text)
+    return found.group(1) if found else ""
+
+
+def _source_lines(src_root: Path, path: str, commit: str, cache: dict) -> list[str]:
+    """The file as the scanner saw it: at the commit it reported, else in the checkout."""
+    key = (commit, path)
+    if key not in cache:
+        text = ""
+        try:
+            if commit and _COMMIT.match(commit):
+                done = subprocess.run(["git", "-C", str(src_root), "show", f"{commit}:{path}"],
+                                      capture_output=True, timeout=20)
+                text = done.stdout.decode("utf-8", "replace") if done.returncode == 0 else ""
+            else:
+                root = src_root.resolve()
+                target = (root / path).resolve()
+                if root in target.parents and target.is_file():
+                    text = target.read_text(encoding="utf-8", errors="replace")
+        except (OSError, subprocess.SubprocessError):
+            text = ""
+        cache[key] = text.splitlines()
+    return cache[key]
+
+
+def tag_secret_values(rows: list[SecretRow], src_root: Path | None) -> None:
+    """Give each secret row a digest of its value, read from the checkout or from the commit the
+    scanner reported, so group_secrets() can tell an example file that holds a real credential
+    (the same value as a configuration file, now or in history) from one with a made-up value.
+    The value itself is never stored. Placeholders get no digest. Safe to call more than once."""
+    if src_root is None:
+        return
+    cache: dict = {}
+    for row in rows:
+        if row.value_id or not row.match or row.line < 1 or not row.path:
+            continue
+        lines = _source_lines(src_root, row.path, row.commit, cache)
+        if row.line > len(lines):
+            continue
+        value = _secret_value(lines[row.line - 1], row.match)
+        if len(value) >= 6 and not PLACEHOLDER.search(value):
+            row.value_id = hmac.new(_VALUE_KEY, value.encode(), hashlib.sha256).hexdigest()[:20]
 
 
 def _short(values: set, limit: int, width: int = 0) -> str:
@@ -1103,6 +1168,7 @@ def prioritize(report: Report, src_root: Path | None = None) -> None:
                                              known_exploited=bool(hits), kev_ids=hits)
     report.dependencies.sort(key=lambda r: (r.priority.rank, SEVERITY_ORDER.index(r.severity), r.package, r.installed))
     root = src_root if src_root is not None else report.src_root
+    tag_secret_values(report.secrets, root)
     report.upgrades = sdt_upgrades.group_upgrades(report.dependencies, root, kev_set, ctx)
     for c in report.config:
         c.priority = sdt_priority.configuration(c.severity, c.path, ctx)
@@ -3081,6 +3147,7 @@ def main() -> int:
                     args.source_url or bitbucket_base(args.repository, args.commit), args.link_to, resolved, ctx,
                     endpoints, kev=kev, src_root=args.src_root,
                     change_review=load_change_review(args.ai_change_review), pull_request=pull_request)
+    tag_secret_values(report.secrets, args.src_root)
     state = report_state(report, args.src_root)
     if args.previous_state and args.previous_state.is_file():
         try:

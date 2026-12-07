@@ -81,7 +81,7 @@ CREDENTIAL_CODE = re.compile(
 # Weaknesses that hurt without anyone reaching the service: not lowered for an internal service.
 NO_ATTACKER_NEEDED = re.compile(r"(?i)crypt|cipher|hash|random|certificate|\btls\b|\bssl\b")
 # Secret kinds that say nothing about what the value unlocks.
-GENERIC_SECRET = re.compile(r"(?i)^(generic|jwt$|jwt-|secret$)")
+GENERIC_SECRET = re.compile(r"(?i)^(generic|jwt$|jwt-|secret$|sdt-config-password$)")
 # Names that say what a generic secret unlocks: it signs sessions or tokens, or it is a password.
 # Matched on the scanner's redacted match ("ADMIN_JWT_SECRET', '[REDACTED]'"), never on a value.
 SIGNING_OR_PASSWORD_NAME = re.compile(
@@ -202,10 +202,12 @@ def code(rule: str, name: str, severity: str, path: str, verdict: str = "", conf
 
 
 def secret(kind: str, paths: list[str] | str, client_key: bool = False, ctx: Context = Context(),
-           names: list[str] = ()) -> Priority:
+           names: list[str] = (), real_copy: str = "") -> Priority:
     """A secret (one kind in one file). The service's exposure does not matter: everyone who can
     read the repository, its clones and its CI logs has the value. `names` are the scanner's
-    redacted matches, which carry the variable name but not the value."""
+    redacted matches, which carry the variable name but not the value. `real_copy` names a file
+    outside tests, examples and documentation that holds the same value: an example file that
+    carries a real credential is not lowered."""
     paths = [paths] if isinstance(paths, str) else list(paths)
     generic = not client_key and bool(GENERIC_SECRET.search(kind or ""))
     if client_key:
@@ -222,7 +224,10 @@ def secret(kind: str, paths: list[str] | str, client_key: bool = False, ctx: Con
     if ctx.visibility == "public":
         raises.append("public repository")
     if paths and all(place(p) == "not shipped" for p in paths):
-        lowers.append("test, example or documentation file")
+        if real_copy:
+            base += f"; the same value as {real_copy}, so not an example value"
+        else:
+            lowers.append("test, example or documentation file")
     if generic and names and all(PUBLIC_BY_DESIGN_NAME.search(n or "") for n in names):
         lowers.append("named as a key that is public by design")
     return decide(start, base, raises, lowers)
@@ -347,8 +352,9 @@ def rules_text(ctx: Context) -> list[str]:
         "starts at P1, a generic key or token at P2, a client key that ships in the app at P3. Raised when its name "
         "says it signs sessions or is a password (a JWT secret, a salt, SECRET_KEY, a password; not a bot check's "
         "secret such as reCAPTCHA's), when the file is served to browsers or the repository is public. Lowered in "
-        "test, example or documentation files (.env.example included), and when its name says it is public by "
-        "design (a site, publishable or anonymous key). The "
+        "test, example or documentation files (.env.example included), unless the same value is also in a file "
+        "that is not one, now or in git history (then the example holds a real credential), and when its name says it is "
+        "public by design (a site, publishable or anonymous key). The "
         "service's exposure does not count: everyone who can read the repository has the value.",
         "Dependencies: a package starts from its worst advisory, or at P1 when one of its advisories is on the "
         "known-exploited (KEV) list and the code imports it. Lowered when no scanned source file imports it, when "

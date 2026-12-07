@@ -1,0 +1,37 @@
+Annotated tests for common/sql.yaml (generic: SQL text as it appears in source strings).
+
+        let sql = r#"
+            # ruleid: scp.common.sql.recursive-time-step-wraps
+            WITH RECURSIVE times AS (
+                SELECT '09:00:00'::time AS time_slot
+                UNION ALL
+                SELECT (time_slot + $1::interval)::time
+                FROM times WHERE time_slot < '16:10:00'
+            )
+            SELECT time_slot FROM times"#;
+
+    String sql = """
+        # ruleid: scp.common.sql.recursive-time-step-wraps
+        WITH RECURSIVE slots AS (
+            SELECT TIME '08:00' AS t
+            UNION ALL
+            SELECT CAST(t + ?::interval AS time) FROM slots WHERE t < TIME '17:00'
+        ) SELECT t FROM slots""";
+
+        # ok: scp.common.sql.recursive-time-step-wraps
+        WITH RECURSIVE days AS (
+            SELECT $1::date AS day
+            UNION ALL
+            SELECT (day + $2::interval)::date FROM days WHERE day < $3::date
+        ) SELECT day FROM days
+
+        # ok: scp.common.sql.recursive-time-step-wraps
+        SELECT generate_series('2000-01-01'::date + '09:00'::time,
+                               '2000-01-01'::date + '16:10'::time, $1::interval)::time AS time_slot
+
+        # ok: scp.common.sql.recursive-time-step-wraps
+        WITH RECURSIVE times AS (
+            SELECT '09:00:00'::time AS time_slot
+            UNION ALL
+            SELECT (time_slot + '5 minutes'::interval)::time FROM times WHERE time_slot < '16:10:00'
+        ) SELECT time_slot FROM times

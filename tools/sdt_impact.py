@@ -100,6 +100,9 @@ RULES: dict[str, RuleEntry] = {
         "C1", "Credential exposure", "high", False,
     ),  # literal secret inside a production config profile; high so prod credentials rank P1 directly
     "scp.common.secrets.public-build-variable": ("C1", "Credential exposure", "medium", False),
+    "scp.common.sql.recursive-time-step-wraps": (
+        "C2", "Logic abuse", "medium", True,
+    ),  # one request keeps a database connection busy until the server stops the query
 
     # Dart and Flutter
     "scp.dart.crypto.aes-ecb": ("C3", "Defence in depth", "high", False),
@@ -255,6 +258,11 @@ RULES: dict[str, RuleEntry] = {
     "scp.python.logic.weak-prng-otp-or-token": ("C2", "Logic abuse", "high", False),
     "scp.python.secrets.env-fallback-literal": ("C1", "Credential exposure", "high", False),
     "scp.python.secrets.hardcoded-secret": ("C1", "Credential exposure", "medium", False),
+
+    # Rust
+    "scp.rust.http.client-ip-from-forwarded-header": ("C3", "Defence in depth", "medium", True),
+    "scp.rust.jwt.claims-read-without-signature-check": ("C1", "Authentication bypass", "medium", True),
+    "scp.rust.jwt.expiry-not-required": ("C3", "Defence in depth", "high", True),
 
     # YAML, Spring config, gateways and infrastructure
     "scp.generic.nginx.sensitive-location-proxied": ("C1", "Authentication bypass", "high", True),
