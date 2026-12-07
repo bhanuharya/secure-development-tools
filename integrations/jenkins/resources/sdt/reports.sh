@@ -10,7 +10,11 @@
 #           SDT_INVENTORY (repository inventory for finding priority; default $SDT_STATE_DIR/inventory.tsv when present),
 #           SDT_KEV_FILE (optional local CISA KEV catalog JSON; allows P1 on imported vulnerable packages),
 #           PR_BASE + SDT_PR_BASE_REPORT (0|1: a pull request scan also reports its target branch, from the
-#           baseline scan, in out/target-branch/; off by default, sdtScan reports the source branch instead)
+#           baseline scan, in out/target-branch/; off by default, sdtScan reports the source branch instead),
+#           PR_BRANCH (a pull request's source branch, for out/pull-request-changes.json),
+#           SDT_PR_CHANGES + SDT_PR_REPORT_ID (a branch scan of a pull request's source branch: that pull
+#           request's pull-request-changes.json and number; the report starts with what the pull request adds
+#           and is named as the pull request's report)
 set -euo pipefail
 set +x
 : "${SRC:?}" "${OUT:?}" "${REPO_SLUG:?}"
@@ -67,8 +71,25 @@ KEV_ARG=()
 [ -n "${SDT_KEV_FILE:-}" ] && KEV_ARG=(--kev "$SDT_KEV_FILE")
 # 'SAST Report - <repo>[ - PR <id>] - <ddmmyy-hhmm>.docx': branch and pull request reports and their scan
 # times are told apart in downloads. One report per build: an older one in OUT would be picked up instead.
-rm -f "$OUT"/SAST\ Report\ -\ *.docx
-REPORT_DOCX="$OUT/SAST Report - $REPO_SLUG${PR_ID:+ - PR $PR_ID} - $(date +%d%m%y-%H%M).docx"
+rm -f "$OUT"/SAST\ Report\ -\ *.docx "$OUT/pull-request-changes.json"
+# A pull request's report also writes what the pull request adds (rows, quality gate) for the top of its
+# source branch's report. That report (SDT_PR_CHANGES, from sdtScan) is then the pull request's one document:
+# it carries the pull request's number and its AI change review, unless the branch has a review of its own.
+PR_CHANGES=()
+REPORT_PR="${PR_ID:-}"
+if [ -n "${PR_ID:-}" ]; then
+  PR_CHANGES=(--changes-out "$OUT/pull-request-changes.json" --pull-request-from "${PR_BRANCH:-}"
+              --pull-request-into "${PR_BASE:-}" --quality-gate "$OUT/quality-gate.txt")
+elif [ -n "${SDT_PR_CHANGES:-}" ] && [ -s "$SDT_PR_CHANGES" ] && [ -n "${SDT_PR_REPORT_ID:-}" ]; then
+  PR_CHANGES=(--pull-request-changes "$SDT_PR_CHANGES")
+  REPORT_PR="$SDT_PR_REPORT_ID"
+  PR_REVIEW="$(dirname "$SDT_PR_CHANGES")/ai-change-review.json"
+  [ ${#CHANGE_REVIEW[@]} -eq 0 ] && [ -s "$PR_REVIEW" ] && CHANGE_REVIEW=(--ai-change-review "$PR_REVIEW")
+fi
+REPORT_DOCX="$OUT/SAST Report - $REPO_SLUG${REPORT_PR:+ - PR $REPORT_PR} - $(date +%d%m%y-%H%M).docx"
+# A pull request reports only what it adds (scan.sh wrote findings-new.json from the baseline).
+REPORT_FINDINGS="$OUT/sdt/findings.json"
+[ -n "${PR_ID:-}" ] && [ -s "$OUT/sdt/findings-new.json" ] && REPORT_FINDINGS="$OUT/sdt/findings-new.json"
 if [ -f "$OUT/sonar-project-key" ] && [ -n "${SONAR_TOKEN:-}" ]; then
   # Same scope scan.sh analysed: no branch parameter for the main branch.
   SCOPE=()
@@ -105,20 +126,20 @@ if [ -f "$OUT/sonar-project-key" ] && [ -n "${SONAR_TOKEN:-}" ]; then
     [ -n "$PREVIOUS" ] && [ -s "$PREVIOUS" ] && TRIAGE+=(--previous-state "$PREVIOUS")
     TRIAGE+=(--state-out "$OUT/report-state.json")
   fi
-  # A pull request reports only what it adds (scan.sh wrote findings-new.json from the baseline).
-  REPORT_FINDINGS="$OUT/sdt/findings.json"
-  [ -n "${PR_ID:-}" ] && [ -s "$OUT/sdt/findings-new.json" ] && REPORT_FINDINGS="$OUT/sdt/findings-new.json"
   # Code security from SonarQube (review states); secrets and dependencies from SDT (commits, versions, reachability).
   python3 "$SDT_HOME/tools/sdt_to_docx.py" --sonar-url "$SONAR_HOST_URL" --project-key "$(cat "$OUT/sonar-project-key")" \
     "${SCOPE[@]}" --findings "$REPORT_FINDINGS" --src-root "$SRC" \
     --repository "$WORKSPACE_NAME/$REPO_SLUG" --scope-url "${SCOPE_URL:-}" \
-    --commit "$COMMIT" "${TRIAGE[@]}" "${KEV_ARG[@]}" "${CHANGE_REVIEW[@]}" --out "$REPORT_DOCX" \
+    --commit "$COMMIT" "${TRIAGE[@]}" "${KEV_ARG[@]}" "${CHANGE_REVIEW[@]}" "${PR_CHANGES[@]}" --out "$REPORT_DOCX" \
     || { log "DOCX report failed"; status=1; }
 else
   # SonarQube was not reached (stage failed): report straight from the SDT findings.
-  python3 "$SDT_HOME/tools/sdt_to_docx.py" --findings "$OUT/sdt/findings.json" --src-root "$SRC" \
+  PR_SCOPE=()
+  [ -n "${PR_ID:-}" ] && PR_SCOPE=(--pull-request "$PR_ID")
+  python3 "$SDT_HOME/tools/sdt_to_docx.py" --findings "$REPORT_FINDINGS" --src-root "$SRC" "${PR_SCOPE[@]}" \
     --repository "$WORKSPACE_NAME/$REPO_SLUG" --project-name "$REPO_SLUG" --scope-url "${SCOPE_URL:-}" \
-    --commit "$COMMIT" "${KEV_ARG[@]}" "${CHANGE_REVIEW[@]}" --out "$REPORT_DOCX" || { log "DOCX report failed"; status=1; }
+    --commit "$COMMIT" "${KEV_ARG[@]}" "${CHANGE_REVIEW[@]}" "${PR_CHANGES[@]}" --out "$REPORT_DOCX" \
+    || { log "DOCX report failed"; status=1; }
 fi
 timing report
 

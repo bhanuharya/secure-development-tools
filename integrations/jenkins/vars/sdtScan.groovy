@@ -39,6 +39,9 @@
  *                             same token; the pull-request comment then links it. Empty: no reports repository
  *   SDT_PR_SOURCE_REPORT      "1" (default): a pull request scan also scans its whole source branch, as a branch
  *                             scan would, and reports it in out/source-branch/. "0": the pull request report only
+ *   SDT_PR_ONE_REPORT         "1" (default, with the source branch scan): one report per pull request, the source
+ *                             branch's, starting with what the pull request adds; it takes the pull request
+ *                             report's place in out/ (that one is kept in out/pull-request-only/). "0": two reports
  */
 def call(Map args = [:]) {
   def cfg = [
@@ -65,6 +68,7 @@ def call(Map args = [:]) {
     prCommentUser   : args.prCommentUser ?: env.SDT_BITBUCKET_API_USER ?: '',
     reportsRepo     : args.reportsRepo ?: env.SDT_REPORTS_REPO ?: '',
     sourceReport    : (args.containsKey('sourceReport') ? args.sourceReport : (env.SDT_PR_SOURCE_REPORT ?: '1')).toString(),
+    oneReport       : (args.containsKey('oneReport') ? args.oneReport : (env.SDT_PR_ONE_REPORT ?: '1')).toString(),
   ]
   if (!cfg.branch && !cfg.prId) { error('sdtScan: give branch, or prId + prBranch + prBase') }
   if (cfg.prMergeCommit && !(cfg.prId && cfg.prBase)) { error('sdtScan: prMergeCommit needs prId and prBase') }
@@ -155,11 +159,17 @@ def call(Map args = [:]) {
                 // The pull request's report lists only what it adds. The whole source branch is scanned too,
                 // exactly as a branch scan of it would be (its own SonarQube branch analysis, history and
                 // report), into out/source-branch/. Its quality gate does not decide this build.
+                // With oneReport, that report starts with what the pull request adds (its report wrote
+                // out/pull-request-changes.json) and becomes the pull request's one report.
+                def one = cfg.oneReport == '1'
                 withEnv(["OUT=${pwd()}/out/source-branch", "SDT_SCAN_BRANCH=${cfg.prBranch}", 'SDT_SCAN_PR_ID=',
                          'SDT_SCAN_PR_BRANCH=', 'SDT_SCAN_PR_BASE=', 'SDT_QUEUE_MS=', 'SDT_CHECKOUT_MS=',
-                         "SCOPE_URL=https://bitbucket.org/${cfg.workspace}/${cfg.repo}/src/${cfg.prBranch}"]) {
+                         "SCOPE_URL=https://bitbucket.org/${cfg.workspace}/${cfg.repo}/src/${cfg.prBranch}",
+                         "SDT_PR_CHANGES=${one ? pwd() + '/out/pull-request-changes.json' : ''}",
+                         "SDT_PR_REPORT_ID=${one ? cfg.prId : ''}"]) {
                   if (!sourceBranchScan() && outcome == 'SUCCESS') { outcome = 'UNSTABLE' }
                 }
+                if (one) { oneReport() }
               }
             }
             if (cfg.prCommentCredentials && (cfg.reportsRepo || cfg.prId)) {
@@ -182,6 +192,7 @@ def call(Map args = [:]) {
       }
     } finally {
       archiveArtifacts artifacts: 'out/*.docx, out/target-branch/*.docx, out/*.xlsx, out/fleet/*.pdf, out/fleet/*.xlsx, ' +
+                                  'out/pull-request-only/*.docx, out/pull-request-changes.json, ' +
                                   'out/source-branch/*.docx, out/source-branch/sdt/findings.json, ' +
                                   'out/source-branch/quality-gate.txt, out/source-branch/timings.tsv, ' +
                                   'out/source-branch/ai-change-review.md, out/source-branch/ai-change-review.json, ' +
@@ -277,6 +288,24 @@ private boolean sourceBranchScan() {
     return false
   }
   return true
+}
+
+/**
+ * One report per pull request: the source branch report that starts with what the pull request adds (reports.sh
+ * names it 'SAST Report - <repo> - PR <id> - <time>.docx') replaces the pull request's own report in out/, where
+ * the comment, the reports repository and downloads look for it. The pull request's own report moves to
+ * out/pull-request-only/. Without such a report (the source branch report failed) nothing moves.
+ */
+private void oneReport() {
+  sh(script: '''
+    combined=$(ls out/source-branch/"SAST Report - "*" - PR "*.docx 2>/dev/null | head -1)
+    [ -n "$combined" ] || { echo 'sdtScan: no combined report; the pull request report stays as it is'; exit 0; }
+    mkdir -p out/pull-request-only
+    for report in out/"SAST Report - "*.docx; do
+      [ -e "$report" ] && mv "$report" out/pull-request-only/
+    done
+    mv "$combined" out/
+  ''', returnStatus: true)
 }
 
 /** Run a .sdt script with BRANCH / PR_* restored from SDT_SCAN_*; returns the exit code. */

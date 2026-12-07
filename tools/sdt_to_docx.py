@@ -329,6 +329,7 @@ class Report:
     src_root: Path | None = None  # repository root for manifest inspection (pom.xml, lockfiles)
     upgrades: list[sdt_upgrades.UpgradeAction] = field(default_factory=list)  # set by prioritize()
     change_review: dict | None = None  # what the report shows of a pull request's AI change review (change_review())
+    pull_request: dict | None = None  # what a pull request adds, at the top of its source branch report
 
 
 # ------------------------------------------------------------------ categorising
@@ -2160,6 +2161,118 @@ def change_review_section(review: dict, where) -> list[str]:
     return out
 
 
+PR_CATEGORY_TEXT = {"code": "Code", "secret": "Secret", "dependency": "Package", "configuration": "Configuration"}
+
+
+def pull_request_changes(report: Report, src_root: Path | None, pull_request: str, source_branch: str = "",
+                         target_branch: str = "", url: str = "", gate_file: Path | None = None) -> dict:
+    """What a pull request adds, for the top of its source branch's report (--changes-out of the pull request's
+    report, --pull-request-changes of the branch report's): one row per finding as the pull request's own report
+    would list it. Rule names, places, packages and priorities only: no code, no secret values, no messages."""
+    report, _withheld = _redact_report(report, src_root)
+    prioritize(report, src_root)
+    rows = []
+    for g in report.code:
+        for o in g.occurrences:
+            if not o.merged_into:
+                rows.append({"category": "code", "priority": o.priority.level if o.priority else "",
+                             "severity": g.severity, "finding": f"{g.name} [{rule_ref(g.rule)}]",
+                             "path": o.path, "line": o.line})
+    for s in group_secrets(report.secrets, report.context):
+        rows.append({"category": "secret", "priority": s.priority.level if s.priority else "",
+                     "severity": s.severity, "finding": f"Secret ({s.kind}), {s.where.lower()}",
+                     "path": s.path, "line": min(s.lines) if s.lines else 0})
+    for r in report.dependencies:
+        target = sdt_upgrades.upgrade_to(r)
+        rows.append({"category": "dependency", "priority": r.priority.level if r.priority else "",
+                     "severity": r.severity,
+                     "finding": f"{r.package} {r.installed}: {_advisories(r, 3)}"
+                                + (f"; upgrade to {target}" if target else "; no fixed version"),
+                     "path": r.manifest, "line": 0})
+    for c in report.config:
+        rows.append({"category": "configuration", "priority": c.priority.level if c.priority else "",
+                     "severity": c.severity, "finding": c.check, "path": c.path, "line": c.line})
+    rank = {level: n for n, level in enumerate(sdt_priority.LEVELS)}
+    rows.sort(key=lambda r: (rank.get(r["priority"], len(rank)), SEVERITY_ORDER.index(r["severity"])
+                             if r["severity"] in SEVERITY_ORDER else len(SEVERITY_ORDER), r["path"], r["line"]))
+    gate, conditions = "", []
+    if gate_file and gate_file.is_file():
+        lines = [line.strip() for line in gate_file.read_text(errors="replace").splitlines() if line.strip()]
+        gate, conditions = (lines[0], lines[1:]) if lines else ("", [])
+    return {"version": 1, "pullRequest": pull_request, "from": source_branch, "into": target_branch, "url": url,
+            "commit": report.commit, "gate": gate, "gateConditions": conditions, "rows": rows}
+
+
+def load_pull_request_changes(path: Path | None) -> dict | None:
+    """pull_request_changes() as written by the pull request's report, or None (the report has no such section)."""
+    if not path or not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        print(f"sdt_to_docx: pull request changes not used ({exc}); branch report only", file=sys.stderr)
+        return None
+    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("rows"), list) \
+            or not str(data.get("pullRequest") or ""):
+        return None
+    return data
+
+
+def pull_request_cover(changes: dict) -> str:
+    """The cover's Pull Request row: what the pull request adds, in one line."""
+    rows = [r for r in changes.get("rows") or [] if isinstance(r, dict)]
+    found = [sdt_priority.Priority(str(r.get("priority")), "") for r in rows if r.get("priority")]
+    adds = f"adds {plural(len(rows), 'finding')} ({level_counts(found)})" if rows else "adds no findings"
+    gate = pull_request_gate(changes).split(":", 1)[0].lower()
+    return f"#{changes.get('pullRequest')} {adds}; quality gate {gate}"
+
+
+def pull_request_gate(changes: dict) -> str:
+    gate = str(changes.get("gate") or "")
+    if gate == "OK":
+        return "Passed"
+    if gate == "ERROR":
+        failed = [str(c) for c in changes.get("gateConditions") or []]
+        return "Failed" + (": " + "; ".join(failed) if failed else "")
+    return "Not completed"
+
+
+def pull_request_section(report: Report, where) -> list[str]:
+    """The Pull Request section at the top of a source branch report: what the pull request adds, its quality
+    gate and its AI change review. `where(path, line)` gives the Where cell (a link when the source is linked)."""
+    pr = report.pull_request or {}
+    number, into = str(pr.get("pullRequest")), str(pr.get("into") or "")
+    branch = str(pr.get("from") or "")
+    rows = [r for r in pr.get("rows") or [] if isinstance(r, dict)]
+    out = [section_heading(f"Pull Request #{number}", 1, "sec_pull_request")]
+    merges = f"Pull request #{number} merges {branch or 'this branch'}" + (f" into {into}" if into else "")
+    out.append(para(run(f"{merges}. This section lists only what the pull request adds"
+                        + (f" against {into}" if into else "") + ". The rest of this report covers the whole "
+                        f"source branch at commit {report.commit or 'the scanned commit'}, including findings "
+                        + (f"that {into} already has." if into else "that were there before the pull request."))))
+    found = [sdt_priority.Priority(str(r.get("priority")), "") for r in rows if r.get("priority")]
+    meta = [("Pull Request", f"#{number}: {branch} into {into}" if branch and into else f"#{number}"),
+            ("New Findings", f"{len(rows)} ({level_counts(found)})" if rows else "None"),
+            ("Quality Gate", pull_request_gate(pr))]
+    if report.change_review:  # the pull request's change review, or the branch's own review when it has one
+        title = change_review_title(report.change_review)
+        meta.append((title, change_review_summary(report.change_review).capitalize() + f" (see {title})"))
+    out.append(table([3096, 6984], [trow(tcell(k, 3096, fill="E6EEF7", bold=True, color=BRAND_COLOR) + tcell(v, 6984))
+                                    for k, v in meta]))
+    if pr.get("url"):
+        out.append(f'<w:p><w:pPr><w:spacing w:before="80" w:after="80"/></w:pPr>{link_run("Open the pull request", "rIdPullRequest", 18)}</w:p>')
+    if not rows:
+        out.append(para(run("The pull request adds no findings.", bold=True)))
+        return out
+    out.append(data_table([("No.", 550), ("Priority", 850), ("Category", 1300), ("Finding", 4380), ("Where", 3000)],
+                          [[i, r.get("priority") or "-", PR_CATEGORY_TEXT.get(str(r.get("category")), "-"),
+                            str(r.get("finding") or ""), where(str(r.get("path") or ""), r.get("line"))]
+                           for i, r in enumerate(rows, 1)], priority_col=1))
+    out.append(para(run("Each of these is also listed, with its details, in the section of its category below.",
+                        size=18, color="4B5563")))
+    return out
+
+
 def body(report: Report, src_root: Path | None, logo: str = "") -> tuple[str, Links]:
     """document.xml body markup, and the external links it uses. `logo` is a ready picture run."""
     links = Links()
@@ -2173,6 +2286,13 @@ def body(report: Report, src_root: Path | None, logo: str = "") -> tuple[str, Li
         if bitbucket:
             return code_url(report.source_base, occs[0].path, [o.line for o in occs])
         return next((o.link for o in occs if o.link), "")
+
+    def where(path: str, line) -> object:
+        """A Where cell: path:line, linked to the source at the scanned commit when there is a source link."""
+        text = f"{path}:{line}" if line else path
+        if not bitbucket or not path:
+            return text
+        return (text, link_run(text, links.rid(code_url(report.source_base, path, [line] if line else [])), 18))
 
     link_header = "File (opens Bitbucket)" if bitbucket else "File (opens SonarQube)"
     total = sum(n for n, _, _ in counts.values())
@@ -2192,6 +2312,7 @@ def body(report: Report, src_root: Path | None, logo: str = "") -> tuple[str, Li
                                f"dependencies & configuration {counts['dependency'][0]})"),
             ("Needs a Decision", str(sum(n for _, _, n in counts.values()))),
             ("Priority", level_counts([p for items in ranked.values() for p in items])),
+            *([("Pull Request", pull_request_cover(report.pull_request))] if report.pull_request else []),
             *([(change_review_title(report.change_review), change_review_summary(report.change_review).capitalize())]
               if report.change_review else []),
             ("Service Exposure", exposure[0].upper() + exposure[1:]),
@@ -2199,6 +2320,8 @@ def body(report: Report, src_root: Path | None, logo: str = "") -> tuple[str, Li
             ("Report Date", date_text)]
     parts.append(table([3096, 6984], [trow(tcell(k, 3096, fill="E6EEF7", bold=True, color=BRAND_COLOR) + tcell(v, 6984))
                                       for k, v in meta]))
+    if report.pull_request:  # what the pull request adds, before the whole branch
+        parts += pull_request_section(report, where)
     parts.append(section_heading("Executive Summary", 1, "sec_summary"))
     parts += [para(run(text)) for text in executive_summary(report)]
     risks = top_risks(report)
@@ -2228,6 +2351,8 @@ def body(report: Report, src_root: Path | None, logo: str = "") -> tuple[str, Li
     parts.append(section_heading("Contents", 1, "sec_contents"))
     parts.append('<w:p><w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r><w:r><w:instrText xml:space="preserve">'
                  ' TOC \\o "1-2" \\h \\z \\u </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r></w:p>')
+    if report.pull_request:
+        parts.append(internal_link(f"Pull Request #{report.pull_request.get('pullRequest')}", "sec_pull_request"))
     parts.append(internal_link("Fix First", "sec_fix_first"))
     if report.change_review:
         parts.append(internal_link(change_review_title(report.change_review), "sec_ai_change"))
@@ -2287,12 +2412,6 @@ def body(report: Report, src_root: Path | None, logo: str = "") -> tuple[str, Li
 
     # ------------------------------------------------ AI change review (pull requests): advisory, after Fix First
     if report.change_review:
-        def where(path: str, line) -> object:
-            text = f"{path}:{line}" if line else path
-            if not bitbucket:
-                return text
-            return (text, link_run(text, links.rid(code_url(report.source_base, path, [line] if line else [])), 18))
-
         parts += change_review_section(report.change_review, where)
 
     # ------------------------------------------------ 1. code security
@@ -2597,6 +2716,9 @@ def write_docx(report: Report, src_root: Path | None, out: Path, template: Path 
     if report.scope_url:
         rels.append(f'<Relationship Id="rIdScope" Type="{rel_type}/hyperlink" '
                     f'Target="{escape(report.scope_url, {chr(34): "&quot;"})}" TargetMode="External"/>')
+    if report.pull_request and report.pull_request.get("url"):
+        rels.append(f'<Relationship Id="rIdPullRequest" Type="{rel_type}/hyperlink" '
+                    f'Target="{escape(str(report.pull_request["url"]), {chr(34): "&quot;"})}" TargetMode="External"/>')
     rels += [f'<Relationship Id="{rid}" Type="{rel_type}/hyperlink" Target="{escape(url, {chr(34): "&quot;"})}" '
              f'TargetMode="External"/>' for url, rid in links.urls.items()]
     if size:
@@ -2851,6 +2973,15 @@ def main() -> int:
     ap.add_argument("--ai-change-review", type=Path,
                     help="ai-change-review.json (sdt_review_diff.py) of this pull request, or of this branch with "
                          "--whole-branch: adds the AI Change Review or AI Code Review section (optional)")
+    ap.add_argument("--changes-out", type=Path,
+                    help="with --pull-request: write what the pull request adds (rows, quality gate), for the top "
+                         "of its source branch's report (--pull-request-changes)")
+    ap.add_argument("--pull-request-from", default="", help="with --changes-out: the pull request's source branch")
+    ap.add_argument("--pull-request-into", default="", help="with --changes-out: the pull request's target branch")
+    ap.add_argument("--quality-gate", type=Path, help="with --changes-out: quality-gate.txt of the pull request scan")
+    ap.add_argument("--pull-request-changes", type=Path,
+                    help="a branch report: what the pull request from this branch adds (--changes-out of the pull "
+                         "request's report), shown first as a Pull Request section")
     ap.add_argument("--previous-state", type=Path,
                     help="report-state.json the previous report of this branch wrote (Changes Since Previous Scan)")
     ap.add_argument("--state-out", type=Path, help="write what this report lists, for the next report's comparison")
@@ -2909,6 +3040,9 @@ def main() -> int:
     found["dependency"] = consolidate(found["dependency"])
 
     scope = f"pull request {args.pull_request}" if args.pull_request else f"branch {args.branch or 'main'}"
+    pull_request = None if args.pull_request else load_pull_request_changes(args.pull_request_changes)
+    if pull_request:
+        scope = f"branch {args.branch or pull_request.get('from') or 'main'} (pull request {pull_request['pullRequest']})"
     project = args.project_name or name.split("/")[-1]
     ai = None
     if args.triage and args.triage.is_file():
@@ -2946,7 +3080,7 @@ def main() -> int:
                     None, "", coverage_gaps(args.coverage, args.findings),
                     args.source_url or bitbucket_base(args.repository, args.commit), args.link_to, resolved, ctx,
                     endpoints, kev=kev, src_root=args.src_root,
-                    change_review=load_change_review(args.ai_change_review))
+                    change_review=load_change_review(args.ai_change_review), pull_request=pull_request)
     state = report_state(report, args.src_root)
     if args.previous_state and args.previous_state.is_file():
         try:
@@ -2964,6 +3098,11 @@ def main() -> int:
             print("sdt_to_docx: the previous report read other sources or is unreadable; no comparison",
                   file=sys.stderr)
     write_docx(report, args.src_root, args.out, args.template, args.logo)
+    if args.changes_out and args.pull_request:
+        changes = pull_request_changes(report, args.src_root, args.pull_request, args.pull_request_from,
+                                       args.pull_request_into, args.scope_url, args.quality_gate)
+        args.changes_out.parent.mkdir(parents=True, exist_ok=True)
+        args.changes_out.write_text(json.dumps(changes, indent=1) + "\n")
     prioritize(report, args.src_root)  # write_docx prioritised its redacted copy, not this report
     state.update(action_state(report, args.src_root))
     if args.state_out:
