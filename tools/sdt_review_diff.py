@@ -434,7 +434,7 @@ def format_file_context(path: str, routes_by_file: dict[str, list[dict]], invari
     return "\n\n".join(sections)
 
 
-def build_prompt(files: list[tuple[str, str]], contexts: dict[str, str] | None = None) -> str:
+def build_prompt(files: list[tuple[str, str]], contexts: dict[str, str] | None = None, whole: bool = False) -> str:
     contexts = contexts or {}
     parts = []
     for path, text in files:
@@ -445,9 +445,16 @@ def build_prompt(files: list[tuple[str, str]], contexts: dict[str, str] | None =
         parts.append(block)
     blocks = "\n\n".join(parts)
     classes = ", ".join(ABUSE_CLASSES)
-    return f"""You are a senior application security reviewer auditing the changes of one pull request for logic abuse and access-control flaws.
+    if whole:
+        intro = """You are a senior application security reviewer auditing the code of one branch for logic abuse and access-control flaws.
+Every line is shown as added: the whole file is under review, not a change.
+Pattern-based scanners already ran. Report only what they miss: security or business-logic problems in this
+code. Focus specifically on:"""
+    else:
+        intro = """You are a senior application security reviewer auditing the changes of one pull request for logic abuse and access-control flaws.
 Pattern-based scanners already ran. Report only what they miss: security or business-logic problems that this
-change INTRODUCES or makes reachable. Focus specifically on:
+change INTRODUCES or makes reachable. Focus specifically on:"""
+    return f"""{intro}
 - BOLA / IDOR (bola-idor): a record read, changed or deleted by an id from the request without binding it to the caller or tenant;
 - BFLA / authz (bfla-authz): a new or changed endpoint, route, job or handler missing authentication, role, or permission checks (or dropping an existing check);
 - Mass assignment (mass-assignment): copying client request fields (role, status, price, discount, balance, isAdmin) into persisted records;
@@ -608,11 +615,14 @@ def verify_findings(findings: list[dict], diff_map: dict[str, str], contexts: di
     return kept, dropped
 
 
-def review_key(model: str, reasoning: str, path: str, text: str, context: str, verify: bool = False) -> str:
+def review_key(model: str, reasoning: str, path: str, text: str, context: str, verify: bool = False,
+               whole: bool = False) -> str:
     """Identity of one file's review question: same model, file, numbered diff and context -> same answer.
     A review that also ran the verification pass is a different answer: turning --verify on must not
-    reuse unverified items (the part is added only then, so earlier keys stay valid)."""
-    parts = (PROMPT_VERSION, model, reasoning, path, text, context) + (("verify",) if verify else ())
+    reuse unverified items (the part is added only then, so earlier keys stay valid). A whole-branch review
+    asks a different question of the same text, so it is kept apart in the same way."""
+    parts = (PROMPT_VERSION, model, reasoning, path, text, context) + (("verify",) if verify else ()) \
+        + (("whole-branch",) if whole else ())
     return "sha256:" + hashlib.sha256("\x00".join(parts).encode()).hexdigest()
 
 
@@ -676,19 +686,20 @@ def review(diffs: dict[str, str], codex: str, model: str, *, per_call_timeout: f
            max_failures: int = 2, call=sdt_triage_codex.run_codex, clock=time.monotonic,
            src_root: Path | None = None, routes_by_file: dict[str, list[dict]] | None = None,
            invariants: list[dict] | None = None, verify: bool = False,
-           memory: dict | None = None, reasoning: str = "", scope: str = "") -> dict:
+           memory: dict | None = None, reasoning: str = "", scope: str = "", whole: bool = False) -> dict:
     """Review the per-file diffs; ``diffs`` maps path -> unified diff.
 
     ``memory`` holds earlier reviews by review_key. A file whose numbered diff and context are the
     same as in an earlier review is not sent again: its earlier findings are reused, so a rescan
     reads the same. A changed file is sent with what the latest review of it in the same ``scope``
-    reported, so a problem that still applies keeps its title. ``memory`` is updated in place."""
+    reported, so a problem that still applies keeps its title. ``memory`` is updated in place.
+    ``whole``: the diffs hold whole files of a branch (compared with an empty tree), not a change."""
     routes_by_file = routes_by_file or {}
     invariants = invariants or []
     memory = {} if memory is None else memory
     now = datetime.now(timezone.utc)
     today = now.date().isoformat()
-    report = {"engine": "codex", "model": model, "advisory": True,
+    report = {"engine": "codex", "model": model, "advisory": True, "mode": "branch" if whole else "pull-request",
               "generated_at": now.isoformat(timespec="seconds"),
               "files_reviewed": [], "files_remembered": [], "files_partial": [], "calls": 0, "failed_calls": 0,
               "stopped": "", "findings": [], "dropped_by_verifier": 0}
@@ -705,7 +716,7 @@ def review(diffs: dict[str, str], codex: str, model: str, *, per_call_timeout: f
             report["files_partial"].append(path)
         callees = collect_callee_context(src_root, path, diffs[path])
         ctx_text = format_file_context(path, routes_by_file, invariants, callees)
-        key = review_key(model, reasoning, path, text, ctx_text, verify)
+        key = review_key(model, reasoning, path, text, ctx_text, verify, whole)
         entry = memory.get(key)
         if isinstance(entry, dict) and isinstance(entry.get("findings"), list):
             entry["used"] = today
@@ -732,7 +743,8 @@ def review(diffs: dict[str, str], codex: str, model: str, *, per_call_timeout: f
             break
         report["calls"] += 1
         try:
-            answer = call(codex, model, build_prompt(group, contexts), min(per_call_timeout, remaining), RESPONSE_SCHEMA)
+            answer = call(codex, model, build_prompt(group, contexts, whole), min(per_call_timeout, remaining),
+                          RESPONSE_SCHEMA)
             found = validate(answer, {path: added[path] for path, _ in group})
         except (subprocess.TimeoutExpired, RuntimeError, ValueError, OSError) as exc:
             failures += 1
@@ -780,11 +792,14 @@ def review(diffs: dict[str, str], codex: str, model: str, *, per_call_timeout: f
 
 
 def markdown(report: dict, base: str, skipped: int, over_limit: int = 0) -> str:
-    lines = ["# AI review of this change (advisory)", "",
+    branch = report.get("mode") == "branch"
+    files = "files" if branch else "changed files"
+    lines = ["# AI review of this branch (advisory)" if branch else "# AI review of this change (advisory)", "",
              f"Model `{report['model']}`"
              + (f" (reasoning {report['reasoning']})" if report.get("reasoning") else "")
-             + f" read {len(report['files_reviewed'])} changed files against `{base}` "
-             f"and reported {len(report['findings'])} possible security problems. {skipped} changed files were "
+             + f" read {len(report['files_reviewed'])} {'code files of this branch' if branch else files}"
+             + ("" if branch else f" against `{base}`")
+             + f" and reported {len(report['findings'])} possible security problems. {skipped} {files} were "
              "not sent (tests, lock files, generated or non-code files).",
              "This is advice for the reviewer: confirm each item in the code before acting on it. "
              "No finding here blocks the build or enters SonarQube.", ""]
@@ -794,8 +809,9 @@ def markdown(report: dict, base: str, skipped: int, over_limit: int = 0) -> str:
     if report.get("dropped_by_verifier"):
         lines += [f"A sceptical verification pass dismissed {report['dropped_by_verifier']} speculative candidate(s).", ""]
     if over_limit:
-        lines += [f"{over_limit} more changed code files were NOT read: the change is larger than the per-review "
-                  "file limit (highest-risk files were prioritized). Review those by hand.", ""]
+        lines += [f"{over_limit} more {'code files' if branch else 'changed code files'} were NOT read: the "
+                  f"{'branch' if branch else 'change'} is larger than the per-review file limit (highest-risk files "
+                  "were prioritized). Review those by hand.", ""]
     if report["files_partial"]:
         lines += ["Only the first part of these large changes was read: " + ", ".join(report["files_partial"]) + ".", ""]
     if report["stopped"]:
@@ -812,7 +828,7 @@ def markdown(report: dict, base: str, skipped: int, over_limit: int = 0) -> str:
             lines.append(f"- **Attack scenario:** {f['attack_scenario']}")
         lines += [f"- **Evidence:** {f['evidence']}", f"- **Check:** {f['check']}", f"- **Fix:** {f['fix']}", ""]
     if not report["findings"]:
-        lines += ["No security problems were found in the changed lines.", ""]
+        lines += [f"No security problems were found in the {'code read' if branch else 'changed lines'}.", ""]
     return "\n".join(lines)
 
 
@@ -823,10 +839,27 @@ def git(src_root: Path, *args: str) -> str:
     return result.stdout
 
 
+def read_change(src_root: Path, base: str, whole: bool = False) -> tuple[list[str], dict[str, str]]:
+    """The files to consider and the diff of each reviewable one: a pull request's changes against ``base``
+    (files added, modified or renamed since the merge base), or with ``whole`` every file of the checked-out
+    branch, as the diff from git's empty tree (its id depends on the repository's hash format)."""
+    if whole:
+        spec = [git(src_root, "hash-object", "-t", "tree", os.devnull).strip(), "HEAD"]
+    else:
+        if base.startswith("-") or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in base):
+            raise RuntimeError(f"invalid --base revision {base!r}")
+        spec = [f"{base}...HEAD"]
+    changed = [p for p in git(src_root, "diff", "--name-only", "--diff-filter=AMR", *spec, "--").splitlines() if p]
+    return changed, {p: git(src_root, "diff", f"-U{CONTEXT}", *spec, "--", p) for p in changed if reviewable(p)}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Optional Codex review of a pull request's changes (advisory).")
     ap.add_argument("--src-root", type=Path, required=True)
-    ap.add_argument("--base", required=True, help="what the change is compared with, e.g. origin/main")
+    ap.add_argument("--base", default="", help="what the change is compared with, e.g. origin/main")
+    ap.add_argument("--whole-branch", action="store_true",
+                    help="review every code file of the checked-out branch (compared with an empty tree) instead of "
+                         "a pull request's changes; on with SDT_AI_BRANCH_REVIEW=1, and --base is not used")
     ap.add_argument("--out", type=Path, required=True, help="ai-change-review.json to write (only when Codex ran)")
     ap.add_argument("--markdown", type=Path, help="also write the review as Markdown")
     ap.add_argument("--endpoints", type=Path, help="optional endpoints.json to enrich prompts with route protection")
@@ -846,20 +879,19 @@ def main() -> int:
                                                 "$SDT_STATE_DIR/ai-change-review/<project>.json, else ~/.cache/sdt/ai-change-review/)")
     ap.add_argument("--refresh", action="store_true", help="ignore remembered reviews and ask again")
     args = ap.parse_args()
+    if not (args.base or args.whole_branch):
+        ap.error("give --base (a pull request's target) or --whole-branch")
+    switch = "SDT_AI_BRANCH_REVIEW" if args.whole_branch else "SDT_AI_DIFF_REVIEW"
     codex = sdt_triage_codex.find_codex(args.codex)
-    if not codex or os.environ.get("SDT_AI_DIFF_REVIEW", "0") != "1":
-        print("sdt_review_diff: off (set SDT_AI_DIFF_REVIEW=1 and install Codex): no change review")
+    if not codex or os.environ.get(switch, "0") != "1":
+        print(f"sdt_review_diff: off (set {switch}=1 and install Codex): no change review")
         return 0
     reasoning = apply_diff_reasoning()
     routes_by_file = load_endpoint_context(args.endpoints)
     invariants = load_domain_invariants(args.src_root, args.invariants)
     try:
-        if args.base.startswith("-") or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in args.base):
-            raise RuntimeError(f"invalid --base revision {args.base!r}")
-        scope = f"{args.base}...HEAD"
-        changed = [p for p in git(args.src_root, "diff", "--name-only", "--diff-filter=AMR", scope, "--").splitlines() if p]
-        code = [p for p in changed if reviewable(p)]
-        all_diffs = {p: git(args.src_root, "diff", f"-U{CONTEXT}", scope, "--", p) for p in code}
+        changed, all_diffs = read_change(args.src_root, args.base, args.whole_branch)
+        code = list(all_diffs)
         ranked = sorted(code, key=lambda p: (-risk_score(p, all_diffs[p], routes_by_file, invariants), p))
         chosen = ranked[:max(args.max_files, 0)]
         diffs = {p: all_diffs[p] for p in chosen}
@@ -873,14 +905,14 @@ def main() -> int:
         per_call_timeout=args.per_call_timeout, budget=args.budget,
         src_root=args.src_root, routes_by_file=routes_by_file,
         invariants=invariants, verify=args.verify,
-        memory=memory, reasoning=reasoning, scope=args.scope,
+        memory=memory, reasoning=reasoning, scope=args.scope, whole=args.whole_branch,
     )
     try:
         save_memory(memory_path, memory, report["generated_at"][:10])
     except OSError as exc:
         print(f"sdt_review_diff: could not keep the review for next time ({exc})", file=sys.stderr)
     report["reasoning"] = reasoning
-    report["base"] = args.base
+    report["base"] = "" if args.whole_branch else args.base
     report["files_over_limit"] = ranked[len(chosen):]
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2) + "\n")
