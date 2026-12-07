@@ -28,7 +28,7 @@ leaves Needs a Decision, Fix First and the Review Notes.
 |---|---|
 | Cover | Logo (when supplied), scope link, metadata (scanners, totals, coverage gaps), Executive Summary (it opens with a summary of actions and at most five Top risks lines), Findings Summary, Changes Since Previous Scan, contents (a Word TOC field with clickable entries) |
 | Fix First | The open P1 and P2 code, secret and configuration findings grouped into actions (one rule, or one merged set, in one file at one priority; routes listed), most urgent first, with the impact, what to do and what set the priority (Why); then a Dependency upgrades table of the P1 and P2 upgrade actions |
-| AI Change Review | Pull request reports with `--ai-change-review` only: the most serious items of the AI change review (see Change review below), not verified and outside the priorities, the gate and SonarQube. On the cover too (one row and one Executive Summary line) |
+| AI Change Review / AI Code Review | Reports with `--ai-change-review` only: the most serious items of the AI review of a pull request's changes (AI Change Review) or of a whole branch (AI Code Review, see Change review below), not verified and outside the priorities, the gate and SonarQube. On the cover too (one row and one Executive Summary line) |
 | 1. Code Security | Per rule: severity, type, status, assignee, risk, then the findings with their assessment (see layout below), then the recommendation for the findings not assessed as false positives |
 | 2. Secret Leaks | Grouped by secret type and file (gitleaks and SonarQube reports of the same file collapse); still-in-code first, Firebase/Google client keys last ("restrict, don't rotate") |
 | 3. Dependencies & Configuration | Upgrade actions first (see Dependency upgrade actions below), then one row per vulnerable package with all its advisories and one **Upgrade To** version (the lowest release that fixes all of them), reachability; Trivy configuration checks |
@@ -224,6 +224,11 @@ Items in a file the review read only in part are left out: the model did not see
 were the least reliable. At most five are shown, most severe and most sensitive data first; the section counts
 what it left out and points to `ai-change-review.md` for the rest. When nothing qualifies it says so, so a
 reader can tell a quiet review from one that did not run (then there is no section).
+A branch scan can have the same review of the whole branch (`--whole-branch`, on with `SDT_AI_BRANCH_REVIEW=1`):
+every code file of the branch is sent as if it were added, highest-risk files first, and the report calls the
+section **AI Code Review**. Files are remembered as above, so a rescan of the branch sends only the files that
+changed. It reads only the branch's own code: a problem that depends on a library (for example a helper that
+does not verify a token's signature) needs a person or the library's own review.
 A rescan reads the same: each file's review is remembered per repository (under `$SDT_STATE_DIR/ai-change-review/`,
 or `SDT_DIFF_REVIEW_MEMORY`), and a file whose change, context, model and reasoning depth are the same as in an
 earlier review is not sent again; its earlier items are reused word for word. A file the pull request changed since

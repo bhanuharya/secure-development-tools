@@ -102,3 +102,19 @@ def test_change_review_runs_before_the_report_and_is_passed_to_it(tmp_path):
     done, out, calls = scan(tmp_path)
     assert done.returncode == 0 and "sdt_review_diff.py" not in calls and "--ai-change-review" not in calls
     assert not (out / "ai-change-review.json").exists()
+
+
+def test_branch_scan_reviews_the_whole_branch_only_when_asked(tmp_path):
+    done, out, calls = scan(tmp_path, PR_ID="", BRANCH="dev", SDT_AI_BRANCH_REVIEW="1", SDT_AI_DIFF_REVIEW="1")
+    assert done.returncode == 0, done.stdout + done.stderr
+    lines = calls.splitlines()
+    review = next(line for line in lines if "sdt_review_diff.py" in line)
+    assert "--whole-branch" in review and "--scope branch-dev" in review and "--max-files 100" in review
+    assert "--base" not in review and "--budget 900" in review
+    report = next(line for line in lines if "sdt_to_docx.py" in line)
+    assert f"--ai-change-review {out / 'ai-change-review.json'}" in report
+    # A branch scan without SDT_AI_BRANCH_REVIEW, and a pull request with only it, get no review.
+    done, out, calls = scan(tmp_path, PR_ID="", BRANCH="dev", SDT_AI_DIFF_REVIEW="1")
+    assert done.returncode == 0 and "sdt_review_diff.py" not in calls
+    done, out, calls = scan(tmp_path, SDT_AI_BRANCH_REVIEW="1")
+    assert done.returncode == 0 and "sdt_review_diff.py" not in calls

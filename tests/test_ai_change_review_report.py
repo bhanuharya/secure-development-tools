@@ -158,3 +158,19 @@ def test_review_with_nothing_serious_says_so_and_branch_reports_have_no_section(
     sdt_to_docx.write_docx(_report(None), None, out)
     paras, tables = _texts(out)
     assert "AI Change Review" not in paras and "AI Change Review" not in {row[0] for row in tables[0]}
+
+
+def test_branch_review_is_called_ai_code_review(tmp_path):
+    review = sdt_to_docx.change_review({**REVIEW, "mode": "branch"})
+    out = tmp_path / "branch-ai.docx"
+    report = sdt_to_docx.Report("orders", "ws/orders", "branch dev", "", "abc1234", "SDT", [], [], [], [],
+                                sdt_to_docx.date(2026, 12, 2), change_review=review)
+    sdt_to_docx.write_docx(report, None, out)
+    paras, tables = _texts(out)
+    assert {row[0]: row[1] for row in tables[0]}["AI Code Review"] == "4 items to check, not verified"
+    assert any(p.startswith("AI code review of the branch: 4 items to check") for p in paras)
+    assert "AI Change Review" not in paras
+    section = paras.index("AI Code Review", max(i for i, p in enumerate(paras) if p == "Fix First"))
+    text = "\n".join(paras[section:paras.index("1. Code Security", section)])
+    assert "read the code of this branch, highest-risk files first," in text
+    assert "5 code files read." in text and "1 code file was not read" in text
