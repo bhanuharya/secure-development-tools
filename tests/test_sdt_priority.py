@@ -81,6 +81,20 @@ def test_secrets_by_kind_and_place():
     assert prio.secret("generic-api-key", "src/api.js", ctx=Context(visibility="public")).level == "P1"
 
 
+def test_an_example_file_with_a_real_value_is_not_lowered():
+    copy = prio.secret("generic-api-key", "docs/example.toml", real_copy="app.toml")
+    assert copy.level == "P2" and copy.why == "generic key or token; the same value as app.toml, so not an example value"
+    assert prio.secret("generic-api-key", "docs/example.toml").level == "P3"
+    # A file that ships has nothing to lower; the copy changes nothing.
+    assert prio.secret("generic-api-key", "src/app.toml", real_copy="other.toml").why == "generic key or token"
+
+
+def test_a_config_password_is_a_generic_secret_raised_by_its_name():
+    p = prio.secret("sdt-config-password", "config/app.toml", names=['feed_password = "[REDACTED]"'])
+    assert p.level == "P1" and "named as a signing key or password ↑" in p.why
+    assert prio.secret("sdt-config-password", "config/app.yml", names=["client-secret: [REDACTED]"]).level == "P2"
+
+
 # --------------------------------------------------------------------- dependencies
 def test_dependencies_by_reachability_manifest_and_service():
     capped = prio.dependency("Critical", "Yes", "package-lock.json")

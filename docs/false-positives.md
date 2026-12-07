@@ -92,10 +92,34 @@ and a source reached through a call into another function, stay separate.
 |---|---|
 | `sdt-url-embedded-credentials` | A password inside a connection URL, `scheme://user:password@host`, for database, cache, queue, FTP and HTTP schemes. |
 | `sdt-jdbc-url-password` | A password passed as a JDBC URL parameter, `jdbc:…?password=…`. |
+| `sdt-config-password` | A password or secret set as a literal in a configuration file (`.toml`, `.yaml`, `.properties`, `.ini`, `.conf`, `.env`, `.json`): a key ending in `password`, `passwd`, `pwd`, `pass`, `passphrase`, `requirepass` or `secret`, with a value of 6 to 11 characters, or a longer one with punctuation. |
 
-Both skip placeholders (`${VAR}`, `<password>`, `{{ var }}`, `%s`), a small set
-of documentation values (`password`, `changeme`, `example`, …), and local or
-documentation hosts (`localhost`, `127.0.0.1`, `example.com`).
+The URL rules skip placeholders (`${VAR}`, `<password>`, `{{ var }}`, `%s`), a
+small set of documentation values (`password`, `changeme`, `example`, …), and
+local or documentation hosts (`localhost`, `127.0.0.1`, `example.com`).
+
+`sdt-config-password` covers what `generic-api-key` cannot. That rule needs a
+value of at least 10 characters from `[A-Za-z0-9_.=-]` with an entropy above
+3.5, and 3.5 takes at least 12 different characters, so a password of 6 to 11
+characters, or any password with other punctuation (`!`, `@`, `#`, …), was
+never reported. A longer value made only of those characters after a
+`password` or `secret` key is left to `generic-api-key`, so each secret is
+reported once and keeps the identity it had. The rule skips references and
+placeholders (`${VAR}`, `{{ … }}`, `ENC(…)`, `vault:`, `!vault`, YAML anchors,
+paths, URLs, `CLIENT_SECRET`-style variable names), documentation and default
+words (`changeme`, `changeit`, `postgres`, `true`, `your-…`, …), the names of
+secrets kept elsewhere (`existingSecret`, `tlsSecret`, `imagePullSecret`) and
+settings named after a password feature (`reset-password`, `forgot-password`).
+Code is left to the code rules. A value of 12 or more characters with low
+entropy and no punctuation is still missed by both rules.
+
+**An example file that holds a real value.** A secret in a test, example or
+documentation file is ranked one step lower. The report reads each reported
+value (from the checkout, or from the commit the scanner reported) and compares
+it with the other places a secret was found; when an example file holds the
+same value as a file that is not an example, now or in git history, it is not
+lowered, and Why says which file. Only a digest made with a key that exists for
+one run is kept, never the value.
 
 ## Secrets: check a finding on your machine
 

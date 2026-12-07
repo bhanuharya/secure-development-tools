@@ -1,0 +1,23 @@
+# SQL text in any language: queries a single request can keep running.
+rules:
+  - id: scp.common.sql.recursive-time-step-wraps
+    languages: [generic]
+    message: >-
+      A recursive query steps a time of day by an interval the caller supplies, until a time
+      is passed. A time of day wraps at midnight, so a step of a whole number of days (1440
+      minutes, 24 hours) comes back to the start, never passes the end, and the query runs
+      until the database stops it, holding a connection and writing temporary files. One
+      request is enough. Bound the step on the server (for example 1 to the length of the
+      session in minutes), or build the slots with generate_series over timestamps, and set
+      a statement timeout.
+    severity: WARNING
+    metadata:
+      title: Recursive query can loop forever on a time step
+      category: security
+      cwe: ["CWE-835", "CWE-400"]
+      owasp: ["A04:2021 - Insecure Design"]
+      confidence: MEDIUM
+    paths:
+      include: ["*.rs", "*.go", "*.java", "*.kt", "*.py", "*.js", "*.ts", "*.cs", "*.php", "*.rb", "*.sql", "*.xml"]
+    pattern-regex: >-
+      (?is)WITH\s+RECURSIVE\b.{0,800}?(?:\(\s*[\w.]+\s*\+\s*(?:\$\d+|\?|:\w+|%s|@\w+)(?:\s*::\s*\w+)*\s*::\s*interval\s*\)\s*::\s*time\b|CAST\s*\(\s*[\w.]+\s*\+\s*(?:\$\d+|\?|:\w+|%s|@\w+)(?:\s*::\s*\w+)*\s*::\s*interval\s+AS\s+time\b)

@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-12-07
+
+- Secrets: a new Gitleaks rule, `sdt-config-password`, reports passwords and secrets in configuration files that
+  `generic-api-key` can never report: values of 6 to 11 characters (below its entropy floor) and values with
+  punctuation. Longer plain values stay with `generic-api-key`, so a secret already reported keeps its identity.
+  Expect new secret findings in Spring, TOML, `.env` and similar files on the next scan.
+- Secrets: an example, test or documentation file is no longer ranked lower when it holds the same value as a file
+  that is not one (now or in git history); Why names that file. The value is compared in memory and never stored.
+- Rust: rules for JWT claims read without a signature check, JWT validation that drops the expiry, and client
+  addresses taken from the first `X-Forwarded-For` entry (or actix's `realip_remote_addr()`).
+- SQL in any language: a recursive query that steps a time of day by a caller's interval is reported. A whole
+  number of days wraps at midnight, so the query never ends.
+
 ## 2026-12-02
 
 - The pull request report has an **AI Change Review** section after Fix First (with `SDT_AI_DIFF_REVIEW=1`): the

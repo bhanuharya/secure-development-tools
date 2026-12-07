@@ -85,3 +85,41 @@ keywords = ["jdbc:"]
     '''^[*xX.]+$''',
     '''(?i)^(?:pass(?:word|wd)?|pwd|secret|changeme|example|test|guest|redacted)$''',
   ]
+
+[[rules]]
+id = "sdt-config-password"
+description = "Password or secret set as a literal in a configuration file"
+# Gitleaks' generic-api-key needs a value of at least 10 characters drawn from
+# [A-Za-z0-9_.=-] with an entropy above 3.5, which takes 12 different characters.
+# So a password of 6 to 11 characters, or one with other punctuation (!, @, #, ...),
+# is never reported by it. This rule reports exactly those values in configuration
+# files; longer values made only of generic-api-key's characters are left to it
+# (second allowlist), so a secret keeps one finding and its existing identity.
+regex = '''(?im)^[ \t]*(?:export[ \t]+|-[ \t]+)?["']?[\w.-]*?(?:password|passwd|passphrase|pwd|requirepass|(?:[_.-]|\b)pass|secret)["']?[ \t]*[:=][ \t]*["']?([^\s"'#,;][^\s"',;]{5,127})["']?[ \t]*,?(?:[ \t]+#.*)?[ \t]*$'''
+secretGroup = 1
+path = '''(?i)(?:\.(?:toml|ya?ml|properties|ini|cfg|conf|env|json)|(?:^|/)\.env(?:\.[\w-]+)?)$'''
+keywords = ["pass", "pwd", "secret"]
+
+  [[rules.allowlists]]
+  description = "Placeholders, references to values kept elsewhere, URLs and values that are not passwords"
+  regexes = [
+    '''^[$<{%\[*&!~/]''',
+    '''^[*xX.]+$''',
+    '''(?i)^(?:ENC\(|vault:|secret:|file:|classpath:|env:|ref\+|arn:)''',
+    '''(?i)^[a-z][a-z0-9+.-]*://''',
+    '''^[A-Z0-9]+(?:_[A-Z0-9]+)+$''',
+    '''(?i)^(?:pass(?:word|wd)?\d*|pwd|secret|changeme|change[_-]me|changeit|example|sample|dummy|testing|test\d*|guest|redacted|postgres|mysql|root|admin|redis|default|none|null|nil|true|false|enabled|disabled|required|optional|placeholder|replace[_-]?me|todo|your[_-]?\w*|my[_-]?(?:password|secret)|\w+_(?:password|secret|pass))$''',
+  ]
+
+  [[rules.allowlists]]
+  description = "Values generic-api-key covers (12 or more of its characters after a password or secret key): one finding per secret"
+  regexTarget = "match"
+  regexes = ['''(?i)(?:passw(?:or)?d|secret)["']?[ \t]*[:=][ \t]*["']?[\w.=+/-]{12,}["']?[ \t]*,?(?:[ \t]+#.*)?[ \t]*$''']
+
+  [[rules.allowlists]]
+  description = "Names of secrets kept elsewhere (Kubernetes, Helm, cloud stores) and settings named after a password feature, not secret values"
+  regexTarget = "match"
+  regexes = [
+    '''(?i)(?:existing|tls|k8s|kube|vault|aws|gcp|azure|ingress|docker|registry|pull|image)[_.-]?secret["']?[ \t]*[:=]''',
+    '''(?i)(?:forgot|reset|change|update|new|confirm|expired?|old)[_.-]?password["']?[ \t]*[:=]''',
+  ]

@@ -1,0 +1,93 @@
+# Rust web services: identity read from unverified tokens, token validation that drops the expiry,
+# and client addresses the client itself writes.
+rules:
+  - id: scp.rust.jwt.claims-read-without-signature-check
+    languages: [rust]
+    message: >-
+      The claims of a JWT are read without checking its signature. Anyone can write a token with
+      any claims (another user's account number, a role), so a claim read this way must not decide
+      whose data is read or written. Verify the token first (jsonwebtoken::decode with the issuer's
+      key), or take the identity the authentication middleware already verified.
+    severity: WARNING
+    metadata:
+      title: JWT claims read without a signature check
+      category: security
+      cwe: ["CWE-345", "CWE-347"]
+      owasp: ["A07:2021 - Identification and Authentication Failures"]
+      confidence: MEDIUM
+    pattern-either:
+      - pattern: jsonwebtoken::dangerous_insecure_decode(...)
+      - pattern: jsonwebtoken::dangerous_insecure_decode::<$C>(...)
+      - pattern: dangerous_insecure_decode(...)
+      - pattern: dangerous_insecure_decode::<$C>(...)
+      - pattern: jsonwebtoken::dangerous::insecure_decode(...)
+      - pattern: jsonwebtoken::dangerous::insecure_decode::<$C>(...)
+      - pattern: dangerous::insecure_decode(...)
+      - pattern: dangerous::insecure_decode::<$C>(...)
+      - pattern: $V.insecure_disable_signature_validation()
+      # The payload segment of a token split by hand: header.payload.signature.
+      - patterns:
+          - pattern-either:
+              - pattern: $T.split('.').nth(1)
+              - pattern: $T.split(".").nth(1)
+              - pattern: $T.splitn(3, '.').nth(1)
+          - metavariable-regex:
+              metavariable: $T
+              regex: (?i)(token|jwt|bearer|authorization|auth_header|credential)
+
+  - id: scp.rust.jwt.expiry-not-required
+    languages: [rust]
+    message: >-
+      The JWT validation no longer requires or checks the expiry (exp) claim. A token issued
+      without exp, or one that leaked, then works forever. Keep exp required (jsonwebtoken's
+      Validation does this by default) and keep checking it.
+    severity: WARNING
+    metadata:
+      title: JWT expiry not required
+      category: security
+      cwe: ["CWE-613"]
+      owasp: ["A07:2021 - Identification and Authentication Failures"]
+      confidence: HIGH
+    pattern-either:
+      - pattern: $V.required_spec_claims.clear()
+      - pattern: $V.required_spec_claims.remove("exp")
+      - pattern: $V.required_spec_claims = HashSet::new()
+      - pattern: $V.required_spec_claims = std::collections::HashSet::new()
+      - pattern: $V.validate_exp = false
+
+  - id: scp.rust.http.client-ip-from-forwarded-header
+    languages: [rust]
+    message: >-
+      The client address is taken from the first X-Forwarded-For entry (actix's
+      realip_remote_addr() reads the same header). The client writes that entry, so a rate limit,
+      an allowlist or a lockout keyed on it is bypassed by sending a new value with each request,
+      and logs record whatever the client claims. Use the connection's peer address, the entry
+      your own proxy appends (the last one), or a header your ingress overwrites.
+    severity: WARNING
+    metadata:
+      title: Client address read from a header the client sets
+      category: security
+      cwe: ["CWE-290", "CWE-348"]
+      owasp: ["A04:2021 - Insecure Design"]
+      confidence: MEDIUM
+    pattern-either:
+      - pattern: $C.realip_remote_addr()
+      - patterns:
+          - pattern: |
+              fn $F(...) -> $R { $...BODY }
+          - metavariable-pattern:
+              metavariable: $...BODY
+              patterns:
+                - pattern-either:
+                    - pattern: $H.get("$NAME")
+                    - pattern: $H.get_all("$NAME")
+                - metavariable-regex:
+                    metavariable: $NAME
+                    regex: (?i)^x-forwarded-for$
+          - metavariable-pattern:
+              metavariable: $...BODY
+              pattern-either:
+                - pattern: $V.split(',').next()
+                - pattern: $V.split(",").next()
+                - pattern: $V.split(',').nth(0)
+          - focus-metavariable: $F
