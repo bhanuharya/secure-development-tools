@@ -10,6 +10,11 @@
 
 ## 2026-12-02
 
+- Branch scans can have the AI review too: with `SDT_AI_BRANCH_REVIEW=1` every code file of the branch is read
+  (highest-risk first, up to `SDT_AI_BRANCH_MAX_FILES`, within `SDT_AI_BRANCH_BUDGET` seconds) and the report
+  gets an **AI Code Review** section with the same rules as the pull request's AI Change Review. A pull
+  request's source branch report gets it too. Reviews are remembered per file, so a rescan sends only the files
+  that changed.
 - The pull request report has an **AI Change Review** section after Fix First (with `SDT_AI_DIFF_REVIEW=1`): the
   change review's items at high severity, and medium ones about access control or about credentials, financial or
   personal data, one item per problem, at most five, marked as not verified and kept out of the priorities, the

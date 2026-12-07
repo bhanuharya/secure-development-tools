@@ -1211,8 +1211,10 @@ def executive_summary(report: Report) -> list[str]:
         if status:
             lines.append(status)
     if report.change_review:
-        lines.append(f"AI change review of the changed lines: {change_review_summary(report.change_review)} "
-                     "(see AI Change Review).")
+        what = "AI code review of the branch" if report.change_review.get("branch") else \
+            "AI change review of the changed lines"
+        lines.append(f"{what}: {change_review_summary(report.change_review)} "
+                     f"(see {change_review_title(report.change_review)}).")
     lines.append(f"Dependencies: {plural(advisories, 'advisory')} in {plural(len(report.dependencies), 'package')}"
                  + (f", {fixable} with a fixed version" if report.dependencies else "")
                  + (f"; {plural(len(report.config), 'configuration check')} failed" if report.config else "") + ".")
@@ -2066,6 +2068,7 @@ def change_review(review: dict, limit: int = CHANGE_REVIEW_MAX) -> dict:
             first["also_at"].append(f"{item['path']}:{item.get('line', '?')}")
             duplicates += 1
     return {"model": str(review.get("model") or ""), "reasoning": str(review.get("reasoning") or ""),
+            "branch": review.get("mode") == "branch",
             "files_read": len(review.get("files_reviewed") or []), "total": len(items), "items": kept[:limit],
             "over_cap": max(len(kept) - limit, 0), "lower": len(items) - len(candidates),
             "partly": sum(1 for f in candidates if f["path"] in partial), "duplicates": duplicates,
@@ -2086,6 +2089,11 @@ def load_change_review(path: Path | None) -> dict | None:
     return change_review(data)
 
 
+def change_review_title(review: dict) -> str:
+    """AI Code Review for a review of a whole branch, AI Change Review for one of a pull request's changes."""
+    return "AI Code Review" if review.get("branch") else "AI Change Review"
+
+
 def change_review_summary(review: dict) -> str:
     """The cover and Executive Summary wording."""
     shown = len(review["items"])
@@ -2096,18 +2104,22 @@ def change_review_summary(review: dict) -> str:
 
 def change_review_section(review: dict, where) -> list[str]:
     """The AI Change Review section. `where(path, line)` gives the Where cell (a link when the source is linked)."""
-    out = [section_heading("AI Change Review", 1, "sec_ai_change"),
-           para(run("An AI model read the lines this pull request changes and looked for problems that rules do not "
-                    "find, such as a record read without an owner check or an endpoint without a permission check. "
-                    "These items are not verified: confirm each one in the code before acting on it. They are not "
-                    "part of the priorities, the quality gate or SonarQube."))]
+    branch = review.get("branch", False)
+    read = ("read the code of this branch, highest-risk files first," if branch
+            else "read the lines this pull request changes")
+    out = [section_heading(change_review_title(review), 1, "sec_ai_change"),
+           para(run(f"An AI model {read} and looked for problems that rules do not find, such as a record read "
+                    "without an owner check or an endpoint without a permission check. These items are not "
+                    "verified: confirm each one in the code before acting on it. They are not part of the "
+                    "priorities, the quality gate or SonarQube."))]
     model = f"Model {review['model']}" + (f" (reasoning {review['reasoning']})" if review["reasoning"] else "")
-    out.append(para(run(f"{model}, {plural(review['files_read'], 'changed file')} read.", size=18, color="4B5563"),
-                    before=0))
+    out.append(para(run(f"{model}, {plural(review['files_read'], 'code file' if branch else 'changed file')} read.",
+                        size=18, color="4B5563"), before=0))
     items = review["items"]
     if not items:
         out.append(para(run("Nothing to check: the review found no problem at high severity, and none about access "
-                            "control or about credentials, financial or personal data, in the changed lines.")))
+                            "control or about credentials, financial or personal data, in the "
+                            + ("code it read." if branch else "changed lines."))))
     else:
         out.append(data_table([("No.", 600), ("Severity", 1000), ("Problem", 4280), ("Data", 1200), ("Where", 3000)],
                               [[i, str(f.get("severity", "")).capitalize(), f["title"],
@@ -2139,7 +2151,8 @@ def change_review_section(review: dict, where) -> list[str]:
                             size=18, color="4B5563")))
     if review["over_limit"]:
         one = review["over_limit"] == 1
-        out.append(para(run(f"{plural(review['over_limit'], 'changed code file')} {'was' if one else 'were'} not read "
+        noun = "code file" if branch else "changed code file"
+        out.append(para(run(f"{plural(review['over_limit'], noun)} {'was' if one else 'were'} not read "
                             f"(more than the review's file limit): review {'it' if one else 'them'} by hand.",
                             size=18, color="4B5563")))
     if review["stopped"]:
@@ -2241,9 +2254,9 @@ def pull_request_section(report: Report, where) -> list[str]:
     meta = [("Pull Request", f"#{number}: {branch} into {into}" if branch and into else f"#{number}"),
             ("New Findings", f"{len(rows)} ({level_counts(found)})" if rows else "None"),
             ("Quality Gate", pull_request_gate(pr))]
-    if report.change_review:
-        meta.append(("AI Change Review", change_review_summary(report.change_review).capitalize()
-                     + " (see AI Change Review)"))
+    if report.change_review:  # the pull request's change review, or the branch's own review when it has one
+        title = change_review_title(report.change_review)
+        meta.append((title, change_review_summary(report.change_review).capitalize() + f" (see {title})"))
     out.append(table([3096, 6984], [trow(tcell(k, 3096, fill="E6EEF7", bold=True, color=BRAND_COLOR) + tcell(v, 6984))
                                     for k, v in meta]))
     if pr.get("url"):
@@ -2300,7 +2313,7 @@ def body(report: Report, src_root: Path | None, logo: str = "") -> tuple[str, Li
             ("Needs a Decision", str(sum(n for _, _, n in counts.values()))),
             ("Priority", level_counts([p for items in ranked.values() for p in items])),
             *([("Pull Request", pull_request_cover(report.pull_request))] if report.pull_request else []),
-            *([("AI Change Review", change_review_summary(report.change_review).capitalize())]
+            *([(change_review_title(report.change_review), change_review_summary(report.change_review).capitalize())]
               if report.change_review else []),
             ("Service Exposure", exposure[0].upper() + exposure[1:]),
             ("Coverage Gaps", f"{len(report.coverage)} (see Review Notes)" if report.coverage else "None found"),
@@ -2342,7 +2355,7 @@ def body(report: Report, src_root: Path | None, logo: str = "") -> tuple[str, Li
         parts.append(internal_link(f"Pull Request #{report.pull_request.get('pullRequest')}", "sec_pull_request"))
     parts.append(internal_link("Fix First", "sec_fix_first"))
     if report.change_review:
-        parts.append(internal_link("AI Change Review", "sec_ai_change"))
+        parts.append(internal_link(change_review_title(report.change_review), "sec_ai_change"))
     parts.append(internal_link("1. Code Security", "sec_code"))
     parts += [internal_link(f"1.{n} {g.name} [{rule_ref(g.rule)}] ({len(g.occurrences)})", f"sec_code_{n}", indent=360)
               for n, g in enumerate(report.code, 1)]
@@ -2958,8 +2971,8 @@ def main() -> int:
     ap.add_argument("--logo", type=Path, default=LOGO, help="PNG for the cover and page header (default: templates/logo.png when present; none is shipped)")
     ap.add_argument("--triage", type=Path, help="per-finding review recommendations from sdt_triage_codex.py (optional)")
     ap.add_argument("--ai-change-review", type=Path,
-                    help="ai-change-review.json of this pull request (sdt_review_diff.py): adds the AI Change Review "
-                         "section (optional)")
+                    help="ai-change-review.json (sdt_review_diff.py) of this pull request, or of this branch with "
+                         "--whole-branch: adds the AI Change Review or AI Code Review section (optional)")
     ap.add_argument("--changes-out", type=Path,
                     help="with --pull-request: write what the pull request adds (rows, quality gate), for the top "
                          "of its source branch's report (--pull-request-changes)")
