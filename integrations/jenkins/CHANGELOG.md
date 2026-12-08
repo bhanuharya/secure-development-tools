@@ -8,6 +8,10 @@
   files (`files_over_limit`), partial files (`files_partial`), failed model calls (`failed_calls`), and early stops
   (`stopped`) are shown in the section and added to **Coverage Gaps** so incomplete reviews never read as "nothing
   found" or "None found". All text fields are passed through secret redaction.
+- Endpoints (auth gates): added credential-scheme subjects (`basic`, `bearer`, `digest`, `apikey`) to the
+  word-token gate matcher (`authSubjectWords`) alongside the two-word `api` + `key` form so middleware such as
+  `VerifyBasic`, `CheckBasicAuth`, `VerifyBearer`, `ValidateApiKey`, and `RequireAPIKey` are recognised as
+  authentication gates and routes behind them are not reported as public or weaker than a previous scan.
 - Endpoints (`requirePrincipalCheck`): when a route invariant requires a principal or owner check and the
   handler body cannot be resolved, the invariant now fails closed ("could not check caller, owner, or tenant
   identity") instead of silently passing. Builds with `requirePrincipalCheck` invariants may now fail on

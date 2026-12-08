@@ -59,6 +59,7 @@ var authSubjectWords = map[string]bool{
 	"identity": true, "scope": true, "scopes": true,
 	"staff": true, "member": true, "membership": true,
 	"access": true,
+	"basic":  true, "bearer": true, "digest": true, "apikey": true,
 }
 
 // authStrictCheckSuffixes turn an auth subject word (such as "token" or
