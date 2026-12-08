@@ -1,0 +1,9 @@
+{
+  "root": ".",
+  "routes": [],
+  "schema": "sdt-endpoints/v1",
+  "summary": {},
+  "unsupported": [
+    "axum (Rust): src/main.rs"
+  ]
+}

@@ -55,6 +55,26 @@ rules:
       - pattern: $V.required_spec_claims = std::collections::HashSet::new()
       - pattern: $V.validate_exp = false
 
+  - id: scp.rust.jwt.audience-not-checked
+    languages: [rust]
+    message: >-
+      The JWT validation does not check the audience (aud) claim. A token the same issuer gave to
+      another application (another client or service that trusts the same identity provider) is
+      then accepted here. Name the audiences this service accepts with set_audience(&[...]) and
+      keep validate_aud on (jsonwebtoken's default).
+    severity: WARNING
+    metadata:
+      title: JWT audience not checked
+      category: security
+      cwe: ["CWE-287"]
+      owasp: ["A07:2021 - Identification and Authentication Failures"]
+      confidence: HIGH
+    pattern-either:
+      - pattern: $V.validate_aud = false
+      # Struct literal (Validation { validate_aud: false, ..Default::default() }): the Rust
+      # pattern parser does not take struct literals, so this form is a regex.
+      - pattern-regex: \bvalidate_aud\s*:\s*false\b
+
   - id: scp.rust.http.client-ip-from-forwarded-header
     languages: [rust]
     message: >-

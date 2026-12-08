@@ -34,7 +34,7 @@ fn validation() -> Validation {
     validation.required_spec_claims.clear();
     // ruleid: scp.rust.jwt.expiry-not-required
     validation.validate_exp = false;
-    // ok: scp.rust.jwt.expiry-not-required
+    // ruleid: scp.rust.jwt.audience-not-checked
     validation.validate_aud = false;
     // ok: scp.rust.jwt.expiry-not-required
     validation.leeway = 0;
@@ -81,4 +81,18 @@ fn peer_key(req: &ServiceRequest) -> String {
 fn claims_unverified_v9(jwt: &str) -> Claims {
     // ruleid: scp.rust.jwt.claims-read-without-signature-check
     jsonwebtoken::dangerous::insecure_decode::<Claims>(jwt).unwrap().claims
+}
+
+fn validation_literal() -> Validation {
+    // ruleid: scp.rust.jwt.audience-not-checked
+    Validation { validate_aud: false, ..Validation::new(Algorithm::HS256) }
+}
+
+fn validation_with_audience() -> Validation {
+    let mut validation = Validation::new(Algorithm::RS256);
+    // ok: scp.rust.jwt.audience-not-checked
+    validation.set_audience(&["orders-api"]);
+    // ok: scp.rust.jwt.audience-not-checked
+    validation.validate_aud = true;
+    validation
 }

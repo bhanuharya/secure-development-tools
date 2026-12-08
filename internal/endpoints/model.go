@@ -68,4 +68,7 @@ type Inventory struct {
 	Routes     []Route        `json:"routes"`
 	Summary    map[string]int `json:"summary"`
 	Unresolved []string       `json:"unresolved,omitempty"`
+	// Unsupported names web frameworks the code uses whose routes this version does not read
+	// ("axum (Rust): src/main.rs"): the routes list misses theirs.
+	Unsupported []string `json:"unsupported,omitempty"`
 }

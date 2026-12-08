@@ -1,0 +1,156 @@
+# Fact rules for Rust web frameworks: actix-web routes, and the other frameworks a report
+# must name as not read (axum, Rocket, warp, Poem, Salvo, Tide).
+#
+# Fact rules are ordinary Opengrep rules whose id starts with "fact." and whose
+# metadata.fact names the kind. They are NOT part of the scan rule pack: they
+# live here so they never become scan findings and rules/manifest.yaml stays
+# untouched. `sdt endpoints` runs only this directory.
+#
+# actix-web builds routes with method chains:
+#   App::new().wrap(m).service(web::scope("/api").wrap(auth).route("/x", web::get().to(h)))
+# A call on a chain (.wrap, .route, .service, .configure, .to) matches from the chain's first
+# token, so its start offset names the level it belongs to: the application, a scope, a
+# resource, or a ServiceConfig parameter. A scope or resource is nested in the .service(...)
+# argument that contains it. The resolver joins the levels by these offsets and reads
+# argument text from the source.
+rules:
+  - id: fact.rs.web
+    languages: [rust]
+    severity: INFO
+    message: Rust web framework in use
+    metadata:
+      fact: rust_web
+    pattern-regex: '\b(?P<FW>actix_web|axum|rocket|warp|poem|salvo|tide)::'
+
+  - id: fact.rs.actix_app
+    languages: [rust]
+    severity: INFO
+    message: actix-web application
+    metadata:
+      fact: actix_app
+    pattern: App::new()
+
+  - id: fact.rs.actix_scope
+    languages: [rust]
+    severity: INFO
+    message: actix-web scope and its path
+    metadata:
+      fact: actix_scope
+    pattern-either:
+      - pattern: web::scope($P)
+      - pattern: Scope::new($P)
+
+  - id: fact.rs.actix_resource
+    languages: [rust]
+    severity: INFO
+    message: actix-web resource and its path
+    metadata:
+      fact: actix_resource
+    pattern-either:
+      - pattern: web::resource($P)
+      - pattern: Resource::new($P)
+
+  - id: fact.rs.actix_wrap
+    languages: [rust]
+    severity: INFO
+    message: middleware on an application, scope, resource or route
+    metadata:
+      fact: actix_wrap
+    pattern-either:
+      - pattern: $X.wrap($M)
+      - pattern: $X.wrap_fn($M)
+
+  # .route(path, target) on an application, scope or ServiceConfig.
+  - id: fact.rs.actix_route
+    languages: [rust]
+    severity: INFO
+    message: actix-web route
+    metadata:
+      fact: actix_route
+    pattern: $R.route($P, $T)
+
+  # .route(target) and .to(handler) on a resource.
+  - id: fact.rs.actix_resource_route
+    languages: [rust]
+    severity: INFO
+    message: actix-web route of a resource
+    metadata:
+      fact: actix_resource_route
+    pattern: $R.route($T)
+
+  - id: fact.rs.actix_resource_to
+    languages: [rust]
+    severity: INFO
+    message: actix-web handler of a resource
+    metadata:
+      fact: actix_resource_to
+    pattern: $R.to($H)
+
+  - id: fact.rs.actix_service
+    languages: [rust]
+    severity: INFO
+    message: actix-web service registration
+    metadata:
+      fact: actix_service
+    pattern: $X.service($A)
+
+  - id: fact.rs.actix_configure
+    languages: [rust]
+    severity: INFO
+    message: actix-web configure call
+    metadata:
+      fact: actix_configure
+    pattern: $X.configure($F)
+
+  - id: fact.rs.actix_config_fn
+    languages: [rust]
+    severity: INFO
+    message: function that registers routes on a ServiceConfig
+    metadata:
+      fact: actix_config_fn
+    pattern: |
+      fn $F(..., $C: &mut ServiceConfig, ...) { ... }
+
+  # A route attribute and the handler under it. A regex, because the Rust pattern parser
+  # does not match attribute arguments such as wrap = "..." or method = "...".
+  - id: fact.rs.actix_handler
+    languages: [rust]
+    severity: INFO
+    message: actix-web route attribute
+    metadata:
+      fact: actix_handler
+    pattern-regex: '#\[\s*(?:actix_web::)?(?P<A>get|post|put|patch|delete|head|options|trace|connect|route)\s*\(\s*"(?P<P>[^"]*)"(?P<REST>[^\]]*)\](?:\s*#\[[^\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(?P<F>\w+)'
+
+  # Handler parameters that may be authentication extractors (BearerAuth, AuthenticatedUser,
+  # Claims). The resolver checks the parameter's outer type against the gate list.
+  - id: fact.rs.actix_extractor
+    languages: [rust]
+    severity: INFO
+    message: handler parameter that may authenticate
+    metadata:
+      fact: actix_extractor
+    patterns:
+      - pattern: |
+          fn $F(..., $P: $T, ...) { ... }
+      - metavariable-regex:
+          metavariable: $T
+          regex: (?i)(auth|jwt|bearer|token|guard|session|login|verify|permission|rbac|acl|role|admin|require|identity|claims|user)
+
+  - id: fact.rs.const
+    languages: [rust]
+    severity: INFO
+    message: string constant (a route path may use it)
+    metadata:
+      fact: rust_const
+    pattern: |
+      const $N: &str = "$V";
+
+  # Test code: #[cfg(test)] items and #[test] functions. The resolver skips the item that
+  # follows (Opengrep does not match module items).
+  - id: fact.rs.test_code
+    languages: [rust]
+    severity: INFO
+    message: test-only item
+    metadata:
+      fact: rust_test
+    pattern-regex: '#\[\s*(?:cfg\s*\(\s*(?:all\s*\(\s*)?test\b[^\]]*|(?:\w+::)*test)\s*\]'

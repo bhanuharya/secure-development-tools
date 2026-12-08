@@ -22,13 +22,17 @@ var (
 
 // resolveFacts sends each fact file to the resolver for its language. Facts
 // are always resolved per file, so one dispatcher keeps both families apart.
-func resolveFacts(facts []Fact, root string, gates *gateMatcher) ([]Route, []string) {
+// The third result lists the web frameworks found whose routes are not read.
+func resolveFacts(facts []Fact, root string, gates *gateMatcher) ([]Route, []string, []string) {
 	goRoutes, goUnresolved := resolveGo(facts, root, gates)
 	springRoutes, springUnresolved := resolveSpring(facts, root)
 	jsRoutes, jsUnresolved := resolveJS(facts, root, gates)
 	pyRoutes, pyUnresolved := resolvePython(facts, root, gates)
-	routes := append(append(append(goRoutes, springRoutes...), jsRoutes...), pyRoutes...)
-	return routes, append(append(append(goUnresolved, springUnresolved...), jsUnresolved...), pyUnresolved...)
+	rsRoutes, rsUnresolved, unsupported := resolveRust(facts, root, gates)
+	routes := append(append(append(append(goRoutes, springRoutes...), jsRoutes...), pyRoutes...), rsRoutes...)
+	unresolved := append(append(append(append(goUnresolved, springUnresolved...), jsUnresolved...), pyUnresolved...),
+		rsUnresolved...)
+	return routes, unresolved, unsupported
 }
 
 // resolveGo turns Go route facts into routes. Groups, Use and the same-file
@@ -437,7 +441,7 @@ func normalizePath(p string) string {
 // serviceOf returns the directory of the nearest module file at or above the
 // file, relative to the scanned root ("." for the root service).
 func serviceOf(root, file string) string {
-	markers := []string{"go.mod", "package.json", "pom.xml", "build.gradle", "build.gradle.kts", "pyproject.toml"}
+	markers := []string{"go.mod", "package.json", "pom.xml", "build.gradle", "build.gradle.kts", "pyproject.toml", "Cargo.toml"}
 	dir := filepath.Dir(file)
 	for {
 		for _, marker := range markers {
