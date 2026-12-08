@@ -287,6 +287,17 @@ class EndpointRoute:
 class EndpointsInventory:
     summary: dict[str, int]
     routes: list[EndpointRoute]
+    # Web frameworks the code uses whose routes the inventory does not read ("axum (Rust): src/main.rs").
+    unsupported: list[str] = field(default_factory=list)
+
+    def coverage_gaps(self) -> list[str]:
+        """One Coverage Gaps line per framework whose routes are missing from the inventory."""
+        gaps = []
+        for entry in self.unsupported:
+            name, _, where = entry.partition(": ")
+            gaps.append(f"Endpoints: {name} routes are not read" + (f" ({where})" if where else "") +
+                        ", so the Endpoints section and the route checks do not cover them.")
+        return gaps
 
     def public_state_changing(self) -> list[EndpointRoute]:
         return [r for r in self.routes
@@ -2050,7 +2061,7 @@ def load_endpoints(path: Path) -> EndpointsInventory:
     summary = {str(k): int(v) for k, v in (doc.get("summary") or {}).items()}
     if not summary:
         summary = dict(Counter(r.protection for r in routes))
-    return EndpointsInventory(summary, routes)
+    return EndpointsInventory(summary, routes, [str(u) for u in doc.get("unsupported") or [] if str(u).strip()])
 
 
 def protection_rows(inv: EndpointsInventory) -> list[list]:
@@ -2139,6 +2150,10 @@ def endpoints_section(inv: EndpointsInventory, changes: dict | None = None) -> l
     parts = [section_heading("4. Endpoints", 1, "sec_endpoints", page_break=True),
              para(run("The route inventory from the endpoints adapter, with the protection each route "
                       "effectively has. Unknown routes are counted but never reported as findings."))]
+    if inv.unsupported:
+        parts.append(para(run("Not read: " + "; ".join(inv.unsupported) + ". The routes of "
+                              + ("this framework are" if len(inv.unsupported) == 1 else "these frameworks are")
+                              + " missing from this section (see Coverage Gaps).")))
     parts.append(para(run("Routes per protection", bold=True), before=140))
     parts.append(data_table([("Protection", 6000), ("Routes", 4080)], protection_rows(inv)))
     public = inv.public_state_changing()
@@ -3257,7 +3272,7 @@ def main() -> int:
             print(f"sdt_to_docx: endpoints not used ({exc}); report without the Endpoints section", file=sys.stderr)
     report = Report(project, args.repository or name, scope, args.scope_url, args.commit, source,
                     found["code"], found["secret"], found["dependency"], found["config"], date.today(), ai,
-                    None, "", coverage_gaps(args.coverage, args.findings),
+                    None, "", coverage_gaps(args.coverage, args.findings) + (endpoints.coverage_gaps() if endpoints else []),
                     args.source_url or bitbucket_base(args.repository, args.commit), args.link_to, resolved, ctx,
                     endpoints, kev=kev, src_root=args.src_root,
                     change_review=load_change_review(args.ai_change_review), pull_request=pull_request)
