@@ -20,12 +20,20 @@ pipeline {
                 sh "git log -1 --grep=\"${env.CHANGE_TITLE}\""
                 // ok: scp.yaml.ci.jenkins-groovy-sh-interpolation
                 sh 'echo Deploying "$TARGET_ENV"'
+                // ok: scp.yaml.ci.jenkins-groovy-sh-interpolation
+                sh "docker build -t app:${env.GIT_COMMIT} ."
 
                 withCredentials([string(credentialsId: 'api-token', variable: 'API_TOKEN')]) {
                     // ruleid: scp.yaml.ci.jenkins-credentials-double-quoted-sh
                     sh "curl -H 'Authorization: Bearer ${API_TOKEN}' https://api.example.com"
+                    // ruleid: scp.yaml.ci.jenkins-credentials-double-quoted-sh
+                    sh "curl -u ${NEXUS_USR}:${NEXUS_PSW} https://nexus.example.com/upload"
                     // ok: scp.yaml.ci.jenkins-credentials-double-quoted-sh
                     sh 'curl -H "Authorization: Bearer $API_TOKEN" https://api.example.com'
+                    // ok: scp.yaml.ci.jenkins-credentials-double-quoted-sh
+                    sh 'curl -u "$NEXUS_USR:$NEXUS_PSW" https://nexus.example.com/upload'
+                    // ok: scp.yaml.ci.jenkins-credentials-double-quoted-sh
+                    sh "echo building in ${env.PWD}"
                 }
 
                 // ruleid: scp.yaml.ci.jenkins-curl-pipe-shell

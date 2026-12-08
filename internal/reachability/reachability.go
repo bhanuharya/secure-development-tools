@@ -268,9 +268,9 @@ var (
 	pyTopModule = regexp.MustCompile(`^[A-Za-z0-9_]+`)
 )
 
-// pyAliases maps normalized PyPI distribution names (lowercased, hyphens — or
-// dotted namespace names) to their known top-level Python import names where
-// distribution and import names differ.
+// pyAliases maps normalized PyPI distribution names (lowercase, hyphenated or
+// dotted) to their known top-level Python import names where the package name
+// and import name differ.
 var pyAliases = map[string][]string{
 	"pyyaml":                     {"yaml"},
 	"pillow":                     {"pil"},

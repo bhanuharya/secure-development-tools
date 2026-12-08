@@ -4,24 +4,75 @@ rules:
   - id: scp.python.jwt.signature-verification-disabled
     languages: [python]
     message: >-
-      JWT signature verification is disabled or unverified claims are read directly. Any caller
-      can forge a token with arbitrary user, account, or role claims without the signing key.
-      Decode tokens with signature verification enabled and an explicit algorithms allowlist.
-    severity: ERROR
+      JWT signature verification is disabled or unverified claims are read without a subsequent
+      verified decode in this function. Any caller can forge a token with arbitrary user, account,
+      or role claims without the signing key. Decode tokens with signature verification enabled
+      and an explicit algorithms allowlist.
+    severity: WARNING
     metadata:
       title: JWT signature verification disabled
       category: security
       cwe: ["CWE-345", "CWE-347"]
       owasp: ["A07:2021 - Identification and Authentication Failures"]
-      confidence: HIGH
+      confidence: MEDIUM
     paths:
       exclude: ["test_*.py", "*_test.py", "conftest.py"]
-    pattern-either:
-      - pattern: 'jwt.decode(..., verify=False, ...)'
-      - pattern: 'jwt.decode(..., options={..., "verify_signature": False, ...}, ...)'
-      - pattern: 'jwt.get_unverified_claims(...)'
-      - pattern: 'jose.jwt.get_unverified_claims(...)'
-      - pattern: 'jose.jwt.decode(..., options={..., "verify_signature": False, ...}, ...)'
+    patterns:
+      - pattern-either:
+          - pattern: 'jwt.decode(..., verify=False, ...)'
+          - pattern: 'jwt.decode(..., options={..., "verify_signature": False, ...}, ...)'
+          - pattern: 'jwt.get_unverified_claims(...)'
+          - pattern: 'jose.jwt.get_unverified_claims(...)'
+          - pattern: 'jose.jwt.decode(..., options={..., "verify_signature": False, ...}, ...)'
+      - pattern-not-inside: |
+          def $F(...):
+            ...
+            <... jwt.decode($TOK, ..., options={..., "verify_signature": False, ...}, ...) ...>
+            ...
+            <... jwt.decode($TOK, $KEY, ...) ...>
+            ...
+      - pattern-not-inside: |
+          def $F(...):
+            ...
+            <... jwt.decode($TOK, ..., options={..., "verify_signature": False, ...}, ...) ...>
+            ...
+            <... jwt.decode($TOK, ..., key=$KEY, ...) ...>
+            ...
+      - pattern-not-inside: |
+          def $F(...):
+            ...
+            <... jwt.decode($TOK, ..., verify=False, ...) ...>
+            ...
+            <... jwt.decode($TOK, $KEY, ...) ...>
+            ...
+      - pattern-not-inside: |
+          def $F(...):
+            ...
+            <... jwt.decode($TOK, $KEY, ...) ...>
+            ...
+            <... jwt.decode($TOK, ..., options={..., "verify_signature": False, ...}, ...) ...>
+            ...
+      - pattern-not-inside: |
+          def $F(...):
+            ...
+            <... jwt.get_unverified_claims($TOK, ...) ...>
+            ...
+            <... jwt.decode($TOK, ...) ...>
+            ...
+      - pattern-not-inside: |
+          def $F(...):
+            ...
+            <... jose.jwt.get_unverified_claims($TOK, ...) ...>
+            ...
+            <... jose.jwt.decode($TOK, ...) ...>
+            ...
+      - pattern-not-inside: |
+          def $F(...):
+            ...
+            <... jose.jwt.decode($TOK, ..., options={..., "verify_signature": False, ...}, ...) ...>
+            ...
+            <... jose.jwt.decode($TOK, $KEY, ...) ...>
+            ...
 
   - id: scp.python.jwt.expiry-not-checked
     languages: [python]

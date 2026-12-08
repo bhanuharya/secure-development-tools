@@ -6,10 +6,11 @@ rules:
     languages: [generic]
     message: >-
       A double-quoted sh step interpolates a build parameter or PR/branch environment variable
-      with Groovy (${params.*}, ${env.CHANGE_*}, ${env.BRANCH_NAME}, ${env.GIT_*}). Groovy expands
-      ${...} before passing the string to the shell, so shell metacharacters in a PR title, branch
-      name or parameter execute commands on the build agent. Use single quotes (sh '...') and read
-      the value as a shell environment variable ("$PARAM_NAME") instead.
+      with Groovy (${params.*}, ${env.CHANGE_*}, ${env.BRANCH_NAME}, ${env.GIT_BRANCH},
+      ${env.TAG_NAME}). Groovy expands ${...} before passing the string to the shell, so shell
+      metacharacters in a PR title, branch name or parameter execute commands on the build agent.
+      Use single quotes (sh '...') and read the value as a shell environment variable ("$PARAM_NAME")
+      instead.
     severity: WARNING
     metadata:
       title: Jenkinsfile sh interpolates untrusted Groovy variable
@@ -20,13 +21,13 @@ rules:
     paths:
       include: ["Jenkinsfile", "Jenkinsfile.*", "*.Jenkinsfile", "*.jenkinsfile"]
     pattern-either:
-      - pattern-regex: '(?m)\bsh\s*(?:\(\s*(?:script\s*:\s*)?)?"(?:\\.|[^"\n])*\$\{\s*(?:params\.[A-Za-z0-9_.-]+|env\.(?:CHANGE_[A-Z0-9_]+|BRANCH_NAME|GIT_BRANCH|GIT_COMMIT|TAG_NAME))\s*\}(?:\\.|[^"\n])*"'
-      - pattern-regex: '(?s)\bsh\s*(?:\(\s*(?:script\s*:\s*)?)?"""(?:[^"]|"(?!"")){0,800}\$\{\s*(?:params\.[A-Za-z0-9_.-]+|env\.(?:CHANGE_[A-Z0-9_]+|BRANCH_NAME|GIT_BRANCH|GIT_COMMIT|TAG_NAME))\s*\}'
+      - pattern-regex: '(?m)\bsh\s*(?:\(\s*(?:script\s*:\s*)?)?"(?:\\.|[^"\n])*\$\{\s*(?:params\.[A-Za-z0-9_.-]+|env\.(?:CHANGE_[A-Z0-9_]+|BRANCH_NAME|GIT_BRANCH|TAG_NAME))\s*\}(?:\\.|[^"\n])*"'
+      - pattern-regex: '(?s)\bsh\s*(?:\(\s*(?:script\s*:\s*)?)?"""(?:[^"]|"(?!"")){0,800}\$\{\s*(?:params\.[A-Za-z0-9_.-]+|env\.(?:CHANGE_[A-Z0-9_]+|BRANCH_NAME|GIT_BRANCH|TAG_NAME))\s*\}'
 
   - id: scp.yaml.ci.jenkins-credentials-double-quoted-sh
     languages: [generic]
     message: >-
-      A double-quoted sh step interpolates a credential-named variable (${...TOKEN/SECRET/PASSWORD/KEY})
+      A double-quoted sh step interpolates a credential-named variable (${...TOKEN/SECRET/PASSWORD/PSW/KEY})
       with Groovy. Groovy expands the secret before Jenkins hands the script to the shell, which
       can bypass log masking, leak secrets in process arguments, and break on special characters.
       Use single quotes (sh '...') so the shell reads the bound environment variable ("$VAR") directly.
@@ -40,8 +41,8 @@ rules:
     paths:
       include: ["Jenkinsfile", "Jenkinsfile.*", "*.Jenkinsfile", "*.jenkinsfile"]
     pattern-either:
-      - pattern-regex: '(?im)\bsh\s*(?:\(\s*(?:script\s*:\s*)?)?"(?:\\.|[^"\n])*\$\{\s*(?:env\.)?[A-Z0-9_]*(?:TOKEN|SECRET|PASS(?:WORD|WD)?|API_?KEY|PRIVATE_?KEY|CRED(?:ENTIAL)?S?)\s*\}(?:\\.|[^"\n])*"'
-      - pattern-regex: '(?is)\bsh\s*(?:\(\s*(?:script\s*:\s*)?)?"""(?:[^"]|"(?!"")){0,800}\$\{\s*(?:env\.)?[A-Z0-9_]*(?:TOKEN|SECRET|PASS(?:WORD|WD)?|API_?KEY|PRIVATE_?KEY|CRED(?:ENTIAL)?S?)\s*\}'
+      - pattern-regex: '(?im)\bsh\s*(?:\(\s*(?:script\s*:\s*)?)?"(?:\\.|[^"\n])*\$\{\s*(?:env\.)?(?:[A-Z0-9_]*(?:TOKEN|SECRET|PASS(?:WORD|WD)?|API_?KEY|PRIVATE_?KEY|CRED(?:ENTIAL)?S?)|(?:[A-Z0-9_]*_)?PSW)\s*\}(?:\\.|[^"\n])*"'
+      - pattern-regex: '(?is)\bsh\s*(?:\(\s*(?:script\s*:\s*)?)?"""(?:[^"]|"(?!"")){0,800}\$\{\s*(?:env\.)?(?:[A-Z0-9_]*(?:TOKEN|SECRET|PASS(?:WORD|WD)?|API_?KEY|PRIVATE_?KEY|CRED(?:ENTIAL)?S?)|(?:[A-Z0-9_]*_)?PSW)\s*\}'
 
   - id: scp.yaml.ci.jenkins-unpinned-shared-library
     languages: [generic]

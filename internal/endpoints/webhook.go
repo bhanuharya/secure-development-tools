@@ -26,10 +26,13 @@ var authCallbackPathRe = regexp.MustCompile(`(?i)(?:^|/)(?:oauth2?|oidc|sso|saml
 // route evidence.
 var webhookSignatureRe = regexp.MustCompile(
 	`(?i)\b(` +
-		`hmac|hmacsha\d+|createhmac|timingsafeequal|compare_digest|constanttimecompare|` +
+		`hmac|hmacsha\d+|createhmac|hash_?hmac|timingsafeequal|compare_digest|constanttimecompare|` +
 		`constructevent|construct_event|validaterequest|validate_request|` +
 		`verifywebhook\w*|verify_webhook\w*|verifysignature\w*|verify_signature\w*|` +
 		`checksignature\w*|check_signature\w*|validatesignature\w*|validate_signature\w*|` +
+		`verify_?hash\w*|validate_?hash\w*|check_?mac\w*|` +
+		`signature_?key|secure_?hash|callback_?hash|webhook_?hash|` +
+		`payload_?signature|body_?signature|request_?signature|` +
 		`webhook_?secret|signing_?secret|callback_?token|callback_?secret|` +
 		`svix|jwks` +
 		`)\b` +
@@ -37,7 +40,7 @@ var webhookSignatureRe = regexp.MustCompile(
 		`|(?i)MessageDigest\.isEqual\s*\(` +
 		`|(?i)\b(?:ed25519|rsa|ecdsa)\.Verify\w*\s*\(` +
 		`|(?i)\b(?:ring::hmac|hmac::Mac|Mac::new_from_slice)\b` +
-		`|(?i)(?:x-hub-signature|stripe-signature|svix-signature|x-signature|x-webhook-signature|x-callback-signature|x-slack-signature|x-twilio-signature|x-razorpay-signature|x-paypal-transmission-sig|x-xendit-callback-token|x-callback-token|webhook-signature|signature-256)`,
+		`|(?i)(?:x-hub-signature|stripe-signature|svix-signature|x-signature|x-signature-key|x-midtrans-signature|x-doku-signature|x-snap-signature|x-webhook-signature|x-callback-signature|x-slack-signature|x-twilio-signature|x-razorpay-signature|x-paypal-transmission-sig|x-xendit-callback-token|x-callback-token|webhook-signature|signature-256)`,
 )
 
 type webhookCandidate struct {

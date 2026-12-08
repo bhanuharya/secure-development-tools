@@ -122,14 +122,16 @@ func TestGateMatcherQuotesConfiguredNames(t *testing.T) {
 
 func TestDefaultGatesRejectNonAuthMiddlewares(t *testing.T) {
 	mustMatch := []string{
-		"AuthMiddleware", "authenticate", "gin.BasicAuth", "HttpAuthentication::bearer", "BearerAuth",
+		"AuthMiddleware", "authenticate", "gin.BasicAuth", "basicauth.New", "jwtauth.Verifier",
+		"HttpAuthentication::bearer", "BearerAuth", "OAuth2PasswordBearer",
 		"JwtMiddleware", "jwt_required", "verifyJwt", "verifyToken", "requireToken",
 		"auth.RequireToken", "auth.RequireStaffToken", "EnsureTokenValidity",
 		"requireAuth", "requireLogin", "login_required", "auth::require_login",
 		"requireRole", "roles_required", "auth::require_role", "hasRole", "NewRoleRouter",
 		"RequirePermission", "requirePermission", "AdminOnly",
+		"SSOMiddleware", "requireSSO", "verify_mfa", "mfaGuard",
 		"requireSession", "verifySession", "checkSession", "sessionAuth", "sessionGuard",
-		"require_user", "require_api_key", "get_current_user",
+		"require_user", "requireActiveUser", "require_api_key", "get_current_user",
 	}
 	for _, name := range mustMatch {
 		if !defaultGates.Matches(name) {
@@ -138,6 +140,10 @@ func TestDefaultGatesRejectNonAuthMiddlewares(t *testing.T) {
 	}
 
 	mustNotMatch := []string{
+		"imageProcessor", "RequestProcessor", "compressor", "preProcessor", "decompress",
+		"checkUserAgent", "validateUserInput", "validateAccountNumberFormat",
+		"requireUserAgent", "requireAccountNumber", "checkAccountBalance", "checkAccessLog",
+		"noAuth", "skipAuth", "allowUnauthenticated", "authorMiddleware",
 		"requireJSON", "requireBody", "requireHeader", "requireHttps", "requireContentType",
 		"verifySchema", "verifyBody", "verifyInput", "verifyPayload", "verifyWebhook", "verifySignature",
 		"csrfToken", "verifyCsrfToken", "xsrfToken", "requireCsrf",

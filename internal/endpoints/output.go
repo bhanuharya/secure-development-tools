@@ -113,12 +113,7 @@ func WriteOpenAPI(w io.Writer, inv *Inventory) error {
 		if rt.ExternalPath != "" {
 			routePath = rt.ExternalPath
 		}
-		if routePath == "" {
-			routePath = "/"
-		}
-		if !strings.HasPrefix(routePath, "/") {
-			routePath = "/" + routePath
-		}
+		routePath = openAPIPath(routePath)
 		var methods []string
 		switch strings.ToUpper(strings.TrimSpace(rt.Method)) {
 		case "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS":
@@ -158,8 +153,8 @@ func WriteOpenAPI(w io.Writer, inv *Inventory) error {
 			Parameters:    params,
 			Responses:     map[string]oaResponse{"200": {Description: "OK"}},
 			Security:      sec,
-			XProtection:   string(rt.Protection),
-			XRoles:        rt.Roles,
+			XProtection:   string(eff.Protection),
+			XRoles:        eff.Roles,
 			XService:      rt.Service,
 			XFramework:    rt.Framework,
 			XHandler:      rt.Handler,
@@ -196,6 +191,51 @@ func WriteOpenAPI(w io.Writer, inv *Inventory) error {
 	}
 	_, err = fmt.Fprintf(w, "%s\n", raw)
 	return err
+}
+
+// openAPIPath ensures a route path starts with `/` and turns Ant wildcard
+// segments (`/**`, `/*`, or segments containing `*`) into valid OpenAPI path
+// template parameters (`{path}`, `{segment}`), avoiding collisions with
+// existing parameter names in the same path.
+func openAPIPath(p string) string {
+	if p == "" {
+		return "/"
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	if !strings.Contains(p, "*") {
+		return p
+	}
+	used := map[string]bool{}
+	for _, m := range pathParamRe.FindAllStringSubmatch(p, -1) {
+		used[m[1]] = true
+	}
+	nextName := func(base string) string {
+		if !used[base] {
+			used[base] = true
+			return base
+		}
+		for n := 2; ; n++ {
+			cand := fmt.Sprintf("%s%d", base, n)
+			if !used[cand] {
+				used[cand] = true
+				return cand
+			}
+		}
+	}
+	segs := strings.Split(p, "/")
+	for i, seg := range segs {
+		if !strings.Contains(seg, "*") {
+			continue
+		}
+		if seg == "**" {
+			segs[i] = "{" + nextName("path") + "}"
+		} else {
+			segs[i] = "{" + nextName("segment") + "}"
+		}
+	}
+	return strings.Join(segs, "/")
 }
 
 // Write renders inv in the requested format (json|csv|table|openapi).

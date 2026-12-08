@@ -5,36 +5,89 @@ import (
 	"strings"
 )
 
-// defaultGateRegex is the built-in authentication/authorization gate list.
-// Broad standalone words such as "require", "verify", "token", and "session"
-// are intentionally scoped to authentication/authorization compounds so
-// unrelated middlewares (requireJSON, verifySchema, csrfToken,
-// sessionMiddleware, cookieSession, tokenBucket) do not falsely classify a
-// public route as authenticated.
-const defaultGateRegex = `(?i)(` +
-	`auth|jwt|bearer|protect|guard|login|logged[-_]?in|signed[-_]?in|` +
-	`permission|rbac|acl|role|admin|principal|oauth|oidc|sso|mfa|current[-_]?user|` +
-	`(?:require|ensure|check|validate|enforce|verify)[-_.]?(?:[a-z0-9_]*[-_.]?)?(?:auth|user|login|logged|session|token|jwt|bearer|role|perm|admin|principal|identity|member|staff|account|cred|access|scope|api[-_]?key)|` +
-	`(?:user|login|auth|session|token|jwt|bearer|role|perm|admin|staff|api[-_]?key)[-_.]?(?:required|verified|check|validat|guard|gate|auth)|` +
-	`(?:access|id|api|staff|refresh|bearer)[-_.]?token|` +
-	`token[-_.]?(?:valid|validator|middleware|verifier|extractor)` +
-	`)`
-
-// nonAuthGateRe rejects middleware names that carry a non-authentication
-// meaning even when paired with words like "verify", "require", or "token"
-// (e.g. csrfToken, verifyCsrfToken, tokenBucket, verifyCaptcha).
-// Explicitly configured endpoints.authGates entries bypass this filter.
-var nonAuthGateRe = regexp.MustCompile(`(?i)(?:csrf|xsrf|captcha|recaptcha|turnstile|token[-_]?bucket|rate[-_]?limit|throttl)`)
-
-// gateMatcher matches names against the default gate list plus the literal
-// names configured in endpoints.authGates (SPEC §7).
+// gateMatcher matches middleware, decorator, dependency, and extractor names
+// against the built-in auth gate rules plus any literal names configured in
+// endpoints.authGates (SPEC §7).
 type gateMatcher struct {
-	re     *regexp.Regexp
 	custom *regexp.Regexp
 }
 
-// defaultGates is shared: the compiled regex is immutable.
-var defaultGates = &gateMatcher{re: regexp.MustCompile(defaultGateRegex)}
+// defaultGates is shared and immutable.
+var defaultGates = &gateMatcher{}
+
+// authGateWords are whole-word tokens (after splitting camelCase, snake_case,
+// kebab-case, dots, and `::`) that unambiguously identify authentication or
+// authorization gates. Matching whole tokens prevents substrings like "sso"
+// from matching inside "imageProcessor", "RequestProcessor", or "compressor".
+var authGateWords = map[string]bool{
+	"auth": true, "auth2": true, "authn": true, "authz": true,
+	"authenticate": true, "authenticated": true, "authentication": true, "authenticator": true,
+	"authorize": true, "authorized": true, "authorization": true, "authorizer": true,
+	"oauth": true, "oauth2": true, "oidc": true, "sso": true, "mfa": true, "totp": true, "webauthn": true,
+	"jwt": true, "bearer": true,
+	"login": true, "loggedin": true, "signin": true, "signedin": true,
+	"protect": true, "protected": true, "protector": true,
+	"guard": true, "guarded": true,
+	"permission": true, "permissions": true, "rbac": true, "acl": true,
+	"role": true, "roles": true, "admin": true, "adminonly": true, "principal": true,
+}
+
+// nonAuthGateWords reject middleware names carrying a non-authentication
+// meaning even when combined with words like "verify", "require", "guard", or
+// "token" (e.g. csrfToken, verifyCsrfToken, verifyCaptcha, rateLimiter).
+// User-configured endpoints.authGates entries bypass this filter.
+var nonAuthGateWords = map[string]bool{
+	"csrf": true, "xsrf": true, "captcha": true, "recaptcha": true, "turnstile": true,
+	"throttle": true, "throttler": true, "throttling": true,
+}
+
+var strictGateVerbs = map[string]bool{
+	"require": true, "ensure": true, "enforce": true,
+}
+
+var broadGateVerbs = map[string]bool{
+	"require": true, "ensure": true, "enforce": true,
+	"check": true, "verify": true, "validate": true, "assert": true, "has": true, "is": true,
+}
+
+// authSubjectWords match when paired with a gate verb or strict verification
+// suffix at the head of a middleware name.
+var authSubjectWords = map[string]bool{
+	"token": true, "session": true,
+	"perm": true, "perms": true,
+	"cred": true, "creds": true, "credential": true, "credentials": true,
+	"identity": true, "scope": true, "scopes": true,
+	"staff": true, "member": true, "membership": true,
+	"access": true,
+}
+
+// authStrictCheckSuffixes turn an auth subject word (such as "token" or
+// "session") into an auth check even without a leading verb (e.g.
+// sessionRequired, tokenValidator, tokenVerifier), while keeping plain storage
+// middleware names like sessionMiddleware and cookieSession unmatched.
+var authStrictCheckSuffixes = map[string]bool{
+	"required": true, "verified": true, "valid": true, "validity": true,
+	"validator": true, "verifier": true, "check": true, "checker": true,
+	"guard": true, "gate": true, "extractor": true,
+}
+
+// authTrailingSuffixes may follow a head auth subject without changing its
+// meaning into an unrelated input validator (so requireUserMiddleware and
+// EnsureTokenValidity match, while checkUserAgent, validateUserInput, and
+// validateAccountNumberFormat do not).
+var authTrailingSuffixes = map[string]bool{
+	"required": true, "verified": true, "valid": true, "validity": true,
+	"validator": true, "verifier": true, "check": true, "checker": true,
+	"guard": true, "gate": true, "auth": true,
+	"middleware": true, "filter": true, "handler": true, "interceptor": true,
+	"decorator": true, "extractor": true, "dep": true, "dependency": true,
+	"only": true, "owner": true, "ownership": true, "control": true,
+	"policy": true, "context": true, "ctx": true,
+}
+
+var authNegationWords = map[string]bool{
+	"no": true, "skip": true, "bypass": true, "disable": true, "without": true,
+}
 
 func newGateMatcher(names []string) *gateMatcher {
 	var parts []string
@@ -48,10 +101,8 @@ func newGateMatcher(names []string) *gateMatcher {
 	if len(parts) == 0 {
 		return defaultGates
 	}
-	customExpr := strings.Join(parts, "|")
 	return &gateMatcher{
-		re:     regexp.MustCompile(defaultGateRegex + "|" + customExpr),
-		custom: regexp.MustCompile(customExpr),
+		custom: regexp.MustCompile(strings.Join(parts, "|")),
 	}
 }
 
@@ -65,10 +116,160 @@ func (g *gateMatcher) Matches(name string) bool {
 	if g.custom != nil && g.custom.MatchString(name) {
 		return true
 	}
-	if nonAuthGateRe.MatchString(name) {
+	words := splitGateWords(name)
+	if len(words) == 0 || isNonAuthGateWords(words) {
 		return false
 	}
-	return g.re.MatchString(name)
+	return matchesDefaultGateWords(words)
+}
+
+// splitGateWords tokenizes an identifier or dotted/scoped callable name into
+// lowercase words on separators and camelCase/acronym transitions.
+func splitGateWords(name string) []string {
+	var out []string
+	n := len(name)
+	i := 0
+	for i < n {
+		for i < n && !isASCIIAlnum(name[i]) {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		i++
+		for i < n && isASCIIAlnum(name[i]) {
+			prev := name[i-1]
+			cur := name[i]
+			nextLower := i+1 < n && isASCIILower(name[i+1])
+			// Split on lower/digit -> Upper (requireAuth, oauth2Bearer) or
+			// acronym -> TitleCase (SSOFilter -> sso, filter).
+			if (isASCIILower(prev) || isASCIIDigit(prev)) && isASCIIUpper(cur) {
+				break
+			}
+			if isASCIIUpper(prev) && isASCIIUpper(cur) && nextLower {
+				break
+			}
+			i++
+		}
+		out = append(out, strings.ToLower(name[start:i]))
+	}
+	return out
+}
+
+func isASCIIUpper(b byte) bool { return b >= 'A' && b <= 'Z' }
+func isASCIILower(b byte) bool { return b >= 'a' && b <= 'z' }
+func isASCIIDigit(b byte) bool { return b >= '0' && b <= '9' }
+func isASCIIAlnum(b byte) bool { return isASCIIUpper(b) || isASCIILower(b) || isASCIIDigit(b) }
+
+func isNonAuthGateWords(words []string) bool {
+	for i, w := range words {
+		if nonAuthGateWords[w] {
+			return true
+		}
+		if i+1 < len(words) {
+			next := words[i+1]
+			if w == "token" && next == "bucket" {
+				return true
+			}
+			if w == "rate" && (next == "limit" || next == "limiter" || next == "limiting") {
+				return true
+			}
+			if authNegationWords[w] && (next == "auth" || next == "authentication" || next == "authorization") {
+				return true
+			}
+			if w == "allow" && (next == "anonymous" || next == "unauthenticated") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func allWordsIn(words []string, allowed map[string]bool) bool {
+	for _, w := range words {
+		if !allowed[w] {
+			return false
+		}
+	}
+	return true
+}
+
+func hasPrecedingVerb(words []string, idx int, verbs map[string]bool) bool {
+	for k := idx - 1; k >= 0 && k >= idx-2; k-- {
+		if verbs[words[k]] {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesDefaultGateWords(words []string) bool {
+	for i, w := range words {
+		// 1. Unambiguous whole-word auth/authz tokens and *auth/*jwt compounds
+		// (e.g. basicauth, jwtauth, isauthenticated), excluding noauth/unauth.
+		if authGateWords[w] {
+			return true
+		}
+		if strings.HasSuffix(w, "auth") && w != "noauth" && w != "unauth" {
+			return true
+		}
+		if strings.HasSuffix(w, "jwt") {
+			return true
+		}
+		if strings.HasSuffix(w, "authenticated") && w != "unauthenticated" {
+			return true
+		}
+
+		// 2. Explicit multi-word auth phrases.
+		if i+1 < len(words) {
+			next := words[i+1]
+			if (w == "logged" || w == "signed") && next == "in" {
+				return true
+			}
+			if (w == "current" || w == "active") && next == "user" && allWordsIn(words[i+2:], authTrailingSuffixes) {
+				return true
+			}
+			if (w == "access" || w == "id" || w == "api" || w == "staff" || w == "refresh" || w == "bearer" || w == "session" || w == "auth") &&
+				next == "token" && allWordsIn(words[i+2:], authTrailingSuffixes) {
+				return true
+			}
+			if w == "api" && next == "key" && allWordsIn(words[i+2:], authTrailingSuffixes) {
+				if hasPrecedingVerb(words, i, broadGateVerbs) || (i+2 < len(words) && authTrailingSuffixes[words[i+2]]) {
+					return true
+				}
+			}
+		}
+		if w == "apikey" && allWordsIn(words[i+1:], authTrailingSuffixes) {
+			if hasPrecedingVerb(words, i, broadGateVerbs) || (i+1 < len(words) && authTrailingSuffixes[words[i+1]]) {
+				return true
+			}
+		}
+
+		// 3. Gate-verb + head-noun auth subjects. Requiring the remaining
+		// tokens to be trailing auth/middleware suffixes ensures non-auth
+		// validators like checkUserAgent, validateUserInput, and
+		// validateAccountNumberFormat never match.
+		if !allWordsIn(words[i+1:], authTrailingSuffixes) {
+			continue
+		}
+		if authSubjectWords[w] {
+			if hasPrecedingVerb(words, i, broadGateVerbs) {
+				return true
+			}
+			if i+1 < len(words) && authStrictCheckSuffixes[words[i+1]] {
+				return true
+			}
+		}
+		// "user" and "account" are common in input/payload validation; require
+		// a strict gate verb (require/ensure/enforce) and head-noun position.
+		if w == "user" || w == "account" {
+			if hasPrecedingVerb(words, i, strictGateVerbs) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // callableName returns the name a middleware expression calls, without its

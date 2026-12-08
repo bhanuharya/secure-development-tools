@@ -115,7 +115,7 @@ pub async fn delete_account(path: web::Path<i64>, conn: web::Data<DbConn>) -> Ht
 func TestAnalyzeWithRootWebhooksWithoutSignatureCheck(t *testing.T) {
 	dir := t.TempDir()
 
-	// Express: one unsigned payment callback, one Stripe-verified webhook, one OAuth callback.
+	// Express: one unsigned payment callback, one Stripe-verified webhook, one Midtrans body-signed callback, one OAuth callback.
 	mustWriteFile(t, filepath.Join(dir, "svc-js", "webhooks.js"), `router.post('/webhooks/payment', async (req, res) => {
   await creditDeposit(req.body.accountId, req.body.amount);
   res.sendStatus(200);
@@ -124,6 +124,12 @@ router.post('/webhooks/stripe', async (req, res) => {
   const sig = req.headers['stripe-signature'];
   const event = stripe.webhooks.constructEvent(req.rawBody, sig, process.env.WEBHOOK_SECRET);
   await handleEvent(event);
+  res.sendStatus(200);
+});
+router.post('/webhooks/midtrans', async (req, res) => {
+  const expected = sha512(req.body.order_id + req.body.status_code + req.body.gross_amount + serverKey);
+  if (req.body.signature_key !== expected) return res.sendStatus(403);
+  await creditDeposit(req.body.order_id);
   res.sendStatus(200);
 });
 router.post('/oauth/callback', async (req, res) => {
@@ -165,7 +171,8 @@ async fn signed_cb(req: HttpRequest, body: web::Bytes) -> HttpResponse {
 		Routes: []endpoints.Route{
 			{Service: "svc-js", Framework: "express", Method: "POST", Path: "/webhooks/payment", Handler: "inline", File: "svc-js/webhooks.js", Line: 1, Protection: endpoints.ProtPublic, Evidence: []string{"webhooks.js:1 no gate"}, Confidence: "high"},
 			{Service: "svc-js", Framework: "express", Method: "POST", Path: "/webhooks/stripe", Handler: "inline", File: "svc-js/webhooks.js", Line: 5, Protection: endpoints.ProtPublic, Evidence: []string{"webhooks.js:5 no gate"}, Confidence: "high"},
-			{Service: "svc-js", Framework: "express", Method: "POST", Path: "/oauth/callback", Handler: "inline", File: "svc-js/webhooks.js", Line: 11, Protection: endpoints.ProtPublic, Evidence: []string{"webhooks.js:11 no gate"}, Confidence: "high"},
+			{Service: "svc-js", Framework: "express", Method: "POST", Path: "/webhooks/midtrans", Handler: "inline", File: "svc-js/webhooks.js", Line: 11, Protection: endpoints.ProtPublic, Evidence: []string{"webhooks.js:11 no gate"}, Confidence: "high"},
+			{Service: "svc-js", Framework: "express", Method: "POST", Path: "/oauth/callback", Handler: "inline", File: "svc-js/webhooks.js", Line: 17, Protection: endpoints.ProtPublic, Evidence: []string{"webhooks.js:17 no gate"}, Confidence: "high"},
 			{Service: "svc-go", Framework: "gin", Method: "POST", Path: "/api/notify", Handler: "handlePartnerNotify", File: "svc-go/callbacks.go", Line: 2, Protection: endpoints.ProtPublic, Evidence: []string{"callbacks.go:2 no gate"}, Confidence: "high"},
 			{Service: "svc-go", Framework: "gin", Method: "POST", Path: "/api/partner/callback", Handler: "handleVerifiedCallback", File: "svc-go/callbacks.go", Line: 6, Protection: endpoints.ProtPublic, Evidence: []string{"routes.go:4 middleware verifyWebhookSignature (does not match the gate list)"}, Confidence: "high"},
 			{Service: "svc-rust", Framework: "actix", Method: "POST", Path: "/callbacks/broker", Handler: "broker_cb", File: "svc-rust/src/cb.rs", Line: 1, Protection: endpoints.ProtPublic, Evidence: []string{"cb.rs:1 no gate"}, Confidence: "high"},
@@ -206,6 +213,86 @@ async fn signed_cb(req: HttpRequest, body: web::Bytes) -> HttpResponse {
 	}
 }
 
+func TestAnalyzeWithRootBOLA_RustSameNameModulesCharLiteralAndMultilineLogs(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteFile(t, filepath.Join(dir, "crate", "Cargo.toml"), "[package]\nname = \"mods\"\nversion = \"0.1.0\"\n")
+	mustWriteFile(t, filepath.Join(dir, "crate", "src", "routes.rs"), `use actix_web::web;
+pub fn configure(cfg: &mut web::ServiceConfig) {
+    cfg.route("/api/orders/{orderId}", web::get().to(orders::get))
+       .route("/api/users/{userId}", web::get().to(users::get));
+}
+`)
+	// Module orders::get has a '\'' char literal, a bare multi-line info!(...) macro logging
+	// caller identity, and an unscoped SQLx lookup -> MUST be flagged as BOLA.
+	mustWriteFile(t, filepath.Join(dir, "crate", "src", "orders.rs"), `use actix_web::{web, HttpResponse};
+pub async fn get(path: web::Path<String>, pool: web::Data<PgPool>) -> HttpResponse {
+    let quote = '\'';
+    info!(
+        caller = %current_user.id,
+        delim = %quote,
+        "fetching order"
+    );
+    debug!("current_user = {:?}", current_user);
+    let row = sqlx::query("SELECT * FROM orders WHERE id = $1")
+        .bind(path.into_inner())
+        .fetch_one(pool.get_ref())
+        .await;
+    HttpResponse::Ok().json(row)
+}
+`)
+	// Module users::get has the SAME function name `get` but scopes by AuthUser -> MUST NOT be flagged.
+	mustWriteFile(t, filepath.Join(dir, "crate", "src", "users.rs"), `use actix_web::{web, HttpResponse};
+pub async fn get(user: AuthUser, path: web::Path<String>, pool: web::Data<PgPool>) -> HttpResponse {
+    let row = sqlx::query("SELECT * FROM users WHERE id = $1 AND tenant_id = $2")
+        .bind(path.into_inner())
+        .bind(user.tenant_id)
+        .fetch_one(pool.get_ref())
+        .await;
+    HttpResponse::Ok().json(row)
+}
+`)
+	// JS handler with a multi-line logger.info referencing req.user.id -> MUST still be flagged.
+	mustWriteFile(t, filepath.Join(dir, "svc-js", "items.js"), `router.get('/api/items/:itemId', async (req, res) => {
+  logger.info(
+    'loading item',
+    { caller: req.user.id }
+  );
+  const item = await prisma.item.findUnique({ where: { id: req.params.itemId } });
+  res.json(item);
+});
+`)
+
+	inv := &endpoints.Inventory{
+		Schema: endpoints.Schema,
+		Root:   ".",
+		Routes: []endpoints.Route{
+			{Service: "crate", Framework: "actix", Method: "GET", Path: "/api/orders/{orderId}", Handler: "orders::get", File: "crate/src/routes.rs", Line: 3, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			{Service: "crate", Framework: "actix", Method: "GET", Path: "/api/users/{userId}", Handler: "users::get", File: "crate/src/routes.rs", Line: 4, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			{Service: "svc-js", Framework: "express", Method: "GET", Path: "/api/items/{itemId}", Handler: "inline", File: "svc-js/items.js", Line: 1, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+		},
+	}
+
+	fs, err := endpoints.AnalyzeWithRoot(dir, inv, config.Defaults().Endpoints)
+	if err != nil {
+		t.Fatalf("AnalyzeWithRoot: %v", err)
+	}
+	got := map[string]*finding.Finding{}
+	for _, f := range fs {
+		if f.Rule.ID == endpoints.RuleBolaUnscopedObjectAccess {
+			got[f.Metadata["endpoint"].(string)] = f
+		}
+	}
+	if _, ok := got["GET /api/orders/{orderId}"]; !ok {
+		t.Errorf("expected BOLA finding for orders::get (multi-line info! + '\\'' char literal), got %+v", got)
+	}
+	if _, ok := got["GET /api/users/{userId}"]; ok {
+		t.Errorf("safe users::get must not be confused with orders::get")
+	}
+	if _, ok := got["GET /api/items/{itemId}"]; !ok {
+		t.Errorf("expected BOLA finding for JS multi-line logger.info, got %+v", got)
+	}
+}
+
 func TestWriteOpenAPI(t *testing.T) {
 	inv := &endpoints.Inventory{
 		Schema: endpoints.Schema,
@@ -226,6 +313,11 @@ func TestWriteOpenAPI(t *testing.T) {
 				Service: ".", Framework: "gin", Method: "ANY",
 				Path: "/legacy/{id}", Handler: "legacy", File: "main.go", Line: 15,
 				Protection: endpoints.ProtAuthenticated, Confidence: "medium",
+			},
+			{
+				Service: "gateway-svc", Framework: "express", Method: "GET",
+				Path: "/admin/**", Handler: "adminProxy", File: "app.js", Line: 30,
+				Protection: endpoints.ProtPublic, UpstreamAuth: "kong-jwt", Confidence: "high",
 			},
 		},
 	}
@@ -264,6 +356,26 @@ func TestWriteOpenAPI(t *testing.T) {
 		if _, ok := legacy[m]; !ok {
 			t.Errorf("ANY route missing method %s", m)
 		}
+	}
+	// Wildcard /admin/** must be normalized to /admin/{path} with a path parameter,
+	// and UpstreamAuth must make x-sdt-protection and security agree (authenticated).
+	if _, rawWildcard := paths["/admin/**"]; rawWildcard {
+		t.Errorf("literal wildcard /admin/** should be normalized to an OpenAPI path parameter")
+	}
+	admin, ok := paths["/admin/{path}"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected normalized wildcard path /admin/{path}, got keys: %v", paths)
+	}
+	adminGet := admin["get"].(map[string]any)
+	if adminGet["x-sdt-protection"] != "authenticated" {
+		t.Errorf("upstream-authenticated x-sdt-protection = %v, want authenticated", adminGet["x-sdt-protection"])
+	}
+	if sec, ok := adminGet["security"].([]any); !ok || len(sec) != 1 {
+		t.Errorf("upstream-authenticated security = %#v, want bearerAuth", adminGet["security"])
+	}
+	adminParams := adminGet["parameters"].([]any)
+	if len(adminParams) != 1 || adminParams[0].(map[string]any)["name"] != "path" {
+		t.Errorf("unexpected wildcard parameters: %v", adminParams)
 	}
 	// Public route has explicit empty security array; protected route requires bearerAuth.
 	if sec, ok := postOp["security"].([]any); !ok || len(sec) != 1 {
