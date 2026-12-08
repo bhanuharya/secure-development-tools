@@ -7,12 +7,14 @@ configuration. `sdt endpoints` lists every route with its effective protection.
 ## The command
 
 ```bash
-sdt endpoints [DIR] [-o FILE] [--format json|csv|table] [--findings FILE]
+sdt endpoints [DIR] [-o FILE] [--format json|csv|table|openapi] [--findings FILE]
 ```
 
 `DIR` defaults to `.`. Without `-o` the default format is `table`; with `-o` it is
-`json`. `--format` wins over both. `--findings FILE` also writes the convention
-findings as a JSON array in the finding schema `sdt scan` uses.
+`json`. `--format` wins over both (`openapi` writes an OpenAPI 3.0.3 JSON spec
+that can be imported directly into Burp Pro or other dynamic API scanners).
+`--findings FILE` also writes the convention findings as a JSON array in the
+finding schema `sdt scan` uses.
 
 ```console
 $ sdt endpoints testdata/endpoints/convention
@@ -218,13 +220,23 @@ CSRF defenses and safe-method guarantees) or `ANY` (bypassing method-scoped
 security matchers such as `HttpMethod.POST`). Read-only noun suffixes such as
 `/transfers/history` or `/refund/policy` are excluded.
 
-**`scp.endpoints.bola-unscoped-object-access`** (warning, CWE-639). An
-`authenticated` (non-`role`) route accepts an object-identifying path parameter
-(`{id}`, `{orderId}`, `{accountId}`, ...) and its resolved handler body performs
-direct repository/ORM/SQL access (`findById`, `db.First`, `prisma.*.findUnique`,
-`db.query`, ...) without referencing the authenticated caller, owner, or tenant.
-Confidence upgrades to `high` when a peer handler in the same service binds
-caller identity. Handlers whose body cannot be resolved cleanly stay silent.
+**`scp.endpoints.bola-unscoped-object-access`** (warning on read, error on
+state change, CWE-639). An `authenticated` (non-`role`) route accepts an
+object-identifying path parameter (`{id}`, `{orderId}`, `{accountId}`, ...) and
+its resolved handler body (Spring, Go, Express/NestJS, Flask/FastAPI, or Rust
+`actix-web`) performs direct repository/ORM/SQL access (`findById`, `db.First`,
+`prisma.*.findUnique`, `db.query`, `sqlx::query*`, `diesel::*`, ...) without
+referencing the authenticated caller, owner, or tenant (pure logging lines do
+not count as scoping). Confidence upgrades to `high` when a peer handler in the
+same service binds caller identity. Handlers whose body cannot be resolved
+cleanly stay silent.
+
+**`scp.endpoints.webhook-without-signature-check`** (warning, CWE-345, CWE-347).
+A public state-changing webhook, IPN, or partner callback route (`/webhooks/*`,
+`/callbacks/*`, `/notify`, excluding OAuth/OIDC/SSO login callbacks) whose
+resolved handler body and middleware chain show no HMAC or cryptographic
+signature verification. Confidence upgrades to `high` when a peer webhook in the
+same service verifies signatures.
 
 **`scp.endpoints.protection-downgraded`** (error, high confidence, CWE-862).
 Emitted during `sdt scan` when the baseline holds an endpoint snapshot (recorded
@@ -256,8 +268,8 @@ lists. The defaults cover login (also a compound auth segment such as
 public side, and administration, internal, roles, transfer,
 withdrawal, approval and password reset on the sensitive side. `authGates`
 lists literal middleware or dependency names added to the built-in gate list,
-so a gate unknown to the defaults (`checkCaller`) protects Go, JavaScript and
-Python routes too.
+so a gate unknown to the defaults (`checkCaller`) protects Go, JavaScript,
+Python, and Rust routes too.
 
 ### Authentication upstream (API gateway, mesh)
 
@@ -293,7 +305,8 @@ and [`schemas/invariants-v1alpha1.json`](../schemas/invariants-v1alpha1.json)):
   `scp.endpoints.invariant-violated` findings (default `error`, blocking PRs).
   Each rule can enforce `minProtection`, `requireRoles`, `forbidMethods`,
   `requireEvidence` (e.g. an idempotency or MFA middleware), and
-  `requirePrincipalCheck`. Unknown keys or malformed contracts fail closed.
+  `requirePrincipalCheck` (which fails closed if a route's handler body cannot
+  be resolved). Unknown keys or malformed contracts fail closed.
 - **`domainInvariants`** attach natural-language business-logic rules to file
   path globs (`payments/**`, `ledger/**`) and are injected automatically into
   `tools/sdt_review_diff.py` alongside `endpoints.json` route protection and

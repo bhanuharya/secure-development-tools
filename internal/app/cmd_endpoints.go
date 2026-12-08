@@ -45,9 +45,9 @@ func newEndpointsCmd() *cobra.Command {
 				}
 			}
 			switch format {
-			case "json", "csv", "table":
+			case "json", "csv", "table", "openapi":
 			default:
-				return failf(ExitInvalidInput, "unknown format %q (want json|csv|table)", format)
+				return failf(ExitInvalidInput, "unknown format %q (want json|csv|table|openapi)", format)
 			}
 
 			// Convention thresholds and gate names come from the same repo
@@ -128,7 +128,7 @@ func newEndpointsCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVarP(&out, "output", "o", "", "write the inventory to FILE instead of stdout")
-	cmd.Flags().StringVar(&format, "format", "", "output format: json|csv|table (default table, or json with -o)")
+	cmd.Flags().StringVar(&format, "format", "", "output format: json|csv|table|openapi (default table, or json with -o)")
 	cmd.Flags().StringVar(&findingsPath, "findings", "", "also write the convention findings (SPEC §6) to FILE as JSON")
 	cmd.Flags().StringVar(&comparePath, "compare", "", "previous endpoints.json to check for protection regressions")
 	return cmd

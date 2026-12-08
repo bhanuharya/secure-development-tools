@@ -1,0 +1,54 @@
+# Bitbucket Pipelines security: remote script piped to shell, mutable container
+# image tags, and mutable pipe versions.
+rules:
+  - id: scp.yaml.ci.bitbucket-curl-pipe-shell
+    languages: [generic]
+    message: >-
+      The Bitbucket Pipeline downloads a remote script and pipes it directly to a shell. A
+      compromised upstream URL or tampered download runs arbitrary code in CI with access to
+      repository secrets. Download the file, verify its SHA-256 checksum, and then execute it.
+    severity: ERROR
+    metadata:
+      title: Bitbucket Pipeline pipes remote script to shell
+      category: security
+      cwe: ["CWE-829"]
+      owasp: ["A08:2021 - Software and Data Integrity Failures"]
+      confidence: HIGH
+    paths:
+      include: ["bitbucket-pipelines.yml", "bitbucket-pipelines.yaml"]
+    pattern-regex: '(?m)\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:/usr/bin/|/bin/)?(?:ba|da|z|a|k)?sh\b'
+
+  - id: scp.yaml.ci.bitbucket-unpinned-image
+    languages: [generic]
+    message: >-
+      The Bitbucket Pipeline container image uses a mutable tag (:latest, :main, :master, :edge,
+      :nightly, :canary). Upstream image rebuilds silently change the build environment and can
+      introduce compromised tooling into CI. Pin the image to a specific version tag or @sha256:
+      digest.
+    severity: WARNING
+    metadata:
+      title: Bitbucket Pipeline container image uses mutable tag
+      category: security
+      cwe: ["CWE-1357"]
+      owasp: ["A08:2021 - Software and Data Integrity Failures"]
+      confidence: HIGH
+    paths:
+      include: ["bitbucket-pipelines.yml", "bitbucket-pipelines.yaml"]
+    pattern-regex: '(?m)^\s*(?:-\s*)?(?:image|name)\s*:\s*["'']?[a-zA-Z0-9._/-]+:(?:latest|main|master|edge|nightly|canary)["'']?\s*(?:#.*)?$'
+
+  - id: scp.yaml.ci.bitbucket-unpinned-pipe
+    languages: [generic]
+    message: >-
+      A Bitbucket Pipeline pipe uses a mutable tag (:latest, :main, :master, :edge, :dev) instead
+      of a pinned release version. Any upstream change to that tag runs automatically inside your
+      pipeline with access to deployment credentials. Pin the pipe to an explicit version tag.
+    severity: WARNING
+    metadata:
+      title: Bitbucket Pipeline pipe uses mutable tag
+      category: security
+      cwe: ["CWE-1357"]
+      owasp: ["A08:2021 - Software and Data Integrity Failures"]
+      confidence: HIGH
+    paths:
+      include: ["bitbucket-pipelines.yml", "bitbucket-pipelines.yaml"]
+    pattern-regex: '(?m)^\s*-\s*pipe\s*:\s*["'']?[a-zA-Z0-9._/-]+:(?:latest|main|master|edge|dev)["'']?\s*(?:#.*)?$'

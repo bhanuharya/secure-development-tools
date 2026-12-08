@@ -109,13 +109,51 @@ func TestPermissionGateNamesAreRoles(t *testing.T) {
 
 func TestGateMatcherQuotesConfiguredNames(t *testing.T) {
 	re := newGateMatcher([]string{"check.caller"})
-	if !re.re.MatchString("check.caller") {
+	if !re.Matches("check.caller") {
 		t.Fatal("literal name does not match itself")
 	}
-	if re.re.MatchString("checkXcaller") {
+	if re.Matches("checkXcaller") {
 		t.Fatal("configured gate was compiled as a regular expression")
 	}
-	if defaultGates.re.MatchString("checkCaller") {
+	if defaultGates.Matches("checkCaller") {
 		t.Fatal("default gate list must not know checkCaller")
+	}
+}
+
+func TestDefaultGatesRejectNonAuthMiddlewares(t *testing.T) {
+	mustMatch := []string{
+		"AuthMiddleware", "authenticate", "gin.BasicAuth", "HttpAuthentication::bearer", "BearerAuth",
+		"JwtMiddleware", "jwt_required", "verifyJwt", "verifyToken", "requireToken",
+		"auth.RequireToken", "auth.RequireStaffToken", "EnsureTokenValidity",
+		"requireAuth", "requireLogin", "login_required", "auth::require_login",
+		"requireRole", "roles_required", "auth::require_role", "hasRole", "NewRoleRouter",
+		"RequirePermission", "requirePermission", "AdminOnly",
+		"requireSession", "verifySession", "checkSession", "sessionAuth", "sessionGuard",
+		"require_user", "require_api_key", "get_current_user",
+	}
+	for _, name := range mustMatch {
+		if !defaultGates.Matches(name) {
+			t.Errorf("defaultGates.Matches(%q) = false, want true", name)
+		}
+	}
+
+	mustNotMatch := []string{
+		"requireJSON", "requireBody", "requireHeader", "requireHttps", "requireContentType",
+		"verifySchema", "verifyBody", "verifyInput", "verifyPayload", "verifyWebhook", "verifySignature",
+		"csrfToken", "verifyCsrfToken", "xsrfToken", "requireCsrf",
+		"sessionMiddleware", "cookieSession", "expressSession", "loadSession",
+		"tokenBucket", "rateLimitToken", "pageToken", "idempotencyToken",
+		"verifyCaptcha", "recaptchaMiddleware", "requestLogger", "cors.New",
+	}
+	for _, name := range mustNotMatch {
+		if defaultGates.Matches(name) {
+			t.Errorf("defaultGates.Matches(%q) = true, want false (non-auth middleware)", name)
+		}
+	}
+
+	// Explicit user configuration overrides built-in non-auth exclusions.
+	custom := newGateMatcher([]string{"sessionMiddleware"})
+	if !custom.Matches("sessionMiddleware") {
+		t.Error("explicit endpoints.authGates entry must override built-in exclusion")
 	}
 }

@@ -336,3 +336,54 @@ func TestJSLockVersion1FollowsRequires(t *testing.T) {
 		}
 	}
 }
+
+func TestPythonAliasesPreventFalseUnreachable(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "pyproject.toml", `[project]
+dependencies = [
+  "PyJWT>=2.8",
+  "python-jose>=3.3",
+  "pycryptodome>=3.20",
+  "python-dotenv>=1.0",
+  "python-multipart>=0.0.9",
+  "djangorestframework>=3.15",
+  "google-cloud-storage>=2.14",
+  "PyYAML>=6.0",
+  "pycustom-internal-auth>=1.0",
+]
+`)
+	write(t, root, "app.py", `import jwt
+from jose import jws
+from Crypto.Cipher import AES
+from dotenv import load_dotenv
+import multipart
+from rest_framework import views
+from google.cloud import storage
+`)
+	cases := []struct {
+		pkg  string
+		want string
+	}{
+		{"PyJWT", Reachable},
+		{"python-jose", Reachable},
+		{"pycryptodome", Reachable},
+		{"python-dotenv", Reachable},
+		{"python-multipart", Reachable},
+		{"djangorestframework", Reachable},
+		{"google-cloud-storage", Reachable},
+		// Known alias (PyYAML -> yaml) and yaml is genuinely not imported -> Unreachable.
+		{"PyYAML", Unreachable},
+		// Unmapped alias-prone PyPI name (py*) -> must fail safe to Unknown, never false Unreachable.
+		{"pycustom-internal-auth", Unknown},
+	}
+	var fs []*finding.Finding
+	for _, c := range cases {
+		fs = append(fs, depFinding(c.pkg, "requirements.txt"))
+	}
+	Annotate(root, fs)
+	for i, c := range cases {
+		if fs[i].Reachability.State != c.want {
+			t.Fatalf("%s: want %s, got %+v", c.pkg, c.want, fs[i].Reachability)
+		}
+	}
+}

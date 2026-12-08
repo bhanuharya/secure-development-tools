@@ -1,0 +1,81 @@
+# Jenkinsfile pipeline security: shell injection through Groovy string interpolation,
+# secrets expanded into double-quoted shell strings, unpinned shared libraries, and
+# remote scripts piped straight into a shell.
+rules:
+  - id: scp.yaml.ci.jenkins-groovy-sh-interpolation
+    languages: [generic]
+    message: >-
+      A double-quoted sh step interpolates a build parameter or PR/branch environment variable
+      with Groovy (${params.*}, ${env.CHANGE_*}, ${env.BRANCH_NAME}, ${env.GIT_*}). Groovy expands
+      ${...} before passing the string to the shell, so shell metacharacters in a PR title, branch
+      name or parameter execute commands on the build agent. Use single quotes (sh '...') and read
+      the value as a shell environment variable ("$PARAM_NAME") instead.
+    severity: WARNING
+    metadata:
+      title: Jenkinsfile sh interpolates untrusted Groovy variable
+      category: security
+      cwe: ["CWE-78"]
+      owasp: ["A03:2021 - Injection"]
+      confidence: HIGH
+    paths:
+      include: ["Jenkinsfile", "Jenkinsfile.*", "*.Jenkinsfile", "*.jenkinsfile"]
+    pattern-either:
+      - pattern-regex: '(?m)\bsh\s*(?:\(\s*(?:script\s*:\s*)?)?"(?:\\.|[^"\n])*\$\{\s*(?:params\.[A-Za-z0-9_.-]+|env\.(?:CHANGE_[A-Z0-9_]+|BRANCH_NAME|GIT_BRANCH|GIT_COMMIT|TAG_NAME))\s*\}(?:\\.|[^"\n])*"'
+      - pattern-regex: '(?s)\bsh\s*(?:\(\s*(?:script\s*:\s*)?)?"""(?:[^"]|"(?!"")){0,800}\$\{\s*(?:params\.[A-Za-z0-9_.-]+|env\.(?:CHANGE_[A-Z0-9_]+|BRANCH_NAME|GIT_BRANCH|GIT_COMMIT|TAG_NAME))\s*\}'
+
+  - id: scp.yaml.ci.jenkins-credentials-double-quoted-sh
+    languages: [generic]
+    message: >-
+      A double-quoted sh step interpolates a credential-named variable (${...TOKEN/SECRET/PASSWORD/KEY})
+      with Groovy. Groovy expands the secret before Jenkins hands the script to the shell, which
+      can bypass log masking, leak secrets in process arguments, and break on special characters.
+      Use single quotes (sh '...') so the shell reads the bound environment variable ("$VAR") directly.
+    severity: WARNING
+    metadata:
+      title: Jenkinsfile secret interpolated in double-quoted sh
+      category: security
+      cwe: ["CWE-532", "CWE-78"]
+      owasp: ["A09:2021 - Security Logging and Monitoring Failures"]
+      confidence: HIGH
+    paths:
+      include: ["Jenkinsfile", "Jenkinsfile.*", "*.Jenkinsfile", "*.jenkinsfile"]
+    pattern-either:
+      - pattern-regex: '(?im)\bsh\s*(?:\(\s*(?:script\s*:\s*)?)?"(?:\\.|[^"\n])*\$\{\s*(?:env\.)?[A-Z0-9_]*(?:TOKEN|SECRET|PASS(?:WORD|WD)?|API_?KEY|PRIVATE_?KEY|CRED(?:ENTIAL)?S?)\s*\}(?:\\.|[^"\n])*"'
+      - pattern-regex: '(?is)\bsh\s*(?:\(\s*(?:script\s*:\s*)?)?"""(?:[^"]|"(?!"")){0,800}\$\{\s*(?:env\.)?[A-Z0-9_]*(?:TOKEN|SECRET|PASS(?:WORD|WD)?|API_?KEY|PRIVATE_?KEY|CRED(?:ENTIAL)?S?)\s*\}'
+
+  - id: scp.yaml.ci.jenkins-unpinned-shared-library
+    languages: [generic]
+    message: >-
+      A Jenkins shared library tracks a mutable branch (@main, @master, @develop, @dev, or @HEAD)
+      instead of a pinned release tag or commit SHA. Any push to that branch runs arbitrary Groovy
+      on the Jenkins controller with full pipeline privileges. Pin the library to an immutable
+      release tag or commit SHA (e.g. @Library('my-lib@v2.4.1')), or omit the ref to inherit the
+      centrally pinned default in Jenkins.
+    severity: WARNING
+    metadata:
+      title: Jenkins shared library pinned to mutable branch
+      category: security
+      cwe: ["CWE-1357"]
+      owasp: ["A08:2021 - Software and Data Integrity Failures"]
+      confidence: HIGH
+    paths:
+      include: ["Jenkinsfile", "Jenkinsfile.*", "*.Jenkinsfile", "*.jenkinsfile"]
+    pattern-regex: '(?m)@Library\s*\(\s*(?:\[\s*)?["''][A-Za-z0-9_./-]+@(?:main|master|develop|dev|HEAD)["'']'
+
+  - id: scp.yaml.ci.jenkins-curl-pipe-shell
+    languages: [generic]
+    message: >-
+      The Jenkins pipeline downloads a remote script and pipes it straight into a shell. A
+      compromised upstream host or tampered download executes arbitrary code on the build agent
+      without integrity verification. Download the artifact to a file, verify its SHA-256 digest,
+      and then run it.
+    severity: ERROR
+    metadata:
+      title: Jenkinsfile pipes remote download directly to shell
+      category: security
+      cwe: ["CWE-829"]
+      owasp: ["A08:2021 - Software and Data Integrity Failures"]
+      confidence: HIGH
+    paths:
+      include: ["Jenkinsfile", "Jenkinsfile.*", "*.Jenkinsfile", "*.jenkinsfile"]
+    pattern-regex: '(?m)\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:/usr/bin/|/bin/)?(?:ba|da|z|a|k)?sh\b'

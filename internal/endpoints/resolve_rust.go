@@ -638,7 +638,7 @@ func (r *rsResolver) add(file string, ctx rsCtx, method, handler string, line in
 	var roles, others []string
 	for _, mw := range chain {
 		name := rsGateName(mw.expr)
-		if !r.matcher.re.MatchString(name) {
+		if !r.matcher.Matches(name) {
 			others = append(others, fmt.Sprintf("%s:%d middleware %s on %s (does not match the gate list)",
 				mw.file, mw.line, rsShown(mw.expr), mw.place))
 			continue
@@ -657,7 +657,7 @@ func (r *rsResolver) add(file string, ctx rsCtx, method, handler string, line in
 			}
 		}
 		for _, p := range r.extractors[service+"\x00"+fnName] {
-			if p.outer != "" && p.outer != "Option" && r.matcher.re.MatchString(p.outer) {
+			if p.outer != "" && p.outer != "Option" && r.matcher.Matches(p.outer) {
 				authenticated, rt.Confidence = true, "medium"
 				rt.Evidence = append(rt.Evidence, fmt.Sprintf("%s:%d handler %s takes %s, an authentication extractor",
 					file, p.line, fnName, p.text))

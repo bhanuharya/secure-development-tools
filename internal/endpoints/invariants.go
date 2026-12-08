@@ -241,12 +241,18 @@ func (ri RouteInvariant) violations(absRoot string, rt Route, evRegexes []*regex
 		}
 	}
 
-	if ri.RequirePrincipalCheck && absRoot != "" && rt.Protection != ProtDenied && rt.Protection != ProtRole {
+	if ri.RequirePrincipalCheck && rt.Protection != ProtDenied && rt.Protection != ProtRole {
 		if len(objectPathParams(rt.Path)) > 0 {
-			if body, _, ok := extractHandlerBody(absRoot, rt); ok && strings.TrimSpace(body) != "" {
-				if !hasPrincipalOrOwnershipCheck(body) {
-					reasons = append(reasons, "handler does not reference authenticated caller, owner, or tenant identity")
+			if absRoot == "" {
+				reasons = append(reasons, "could not check caller, owner, or tenant identity: source root unavailable")
+			} else if body, _, ok := extractHandlerBody(absRoot, rt); !ok || strings.TrimSpace(body) == "" {
+				handlerName := strings.TrimSpace(rt.Handler)
+				if handlerName == "" {
+					handlerName = rt.File
 				}
+				reasons = append(reasons, fmt.Sprintf("could not check caller, owner, or tenant identity: handler body for %q could not be resolved", handlerName))
+			} else if !hasPrincipalOrOwnershipCheck(body) {
+				reasons = append(reasons, "handler does not reference authenticated caller, owner, or tenant identity")
 			}
 		}
 	}

@@ -1,0 +1,38 @@
+// ruleid: scp.yaml.ci.jenkins-unpinned-shared-library
+@Library('sec-shared-lib@main') _
+// ruleid: scp.yaml.ci.jenkins-unpinned-shared-library
+@Library(['sec-shared-lib@master']) _
+// ok: scp.yaml.ci.jenkins-unpinned-shared-library
+@Library('sec-shared-lib') _
+// ok: scp.yaml.ci.jenkins-unpinned-shared-library
+@Library('sec-shared-lib@v2.4.1') _
+// ok: scp.yaml.ci.jenkins-unpinned-shared-library
+@Library('sec-shared-lib@a1b2c3d4e5f67890') _
+
+pipeline {
+    agent any
+    stages {
+        stage('Build') {
+            steps {
+                // ruleid: scp.yaml.ci.jenkins-groovy-sh-interpolation
+                sh "echo Deploying ${params.TARGET_ENV}"
+                // ruleid: scp.yaml.ci.jenkins-groovy-sh-interpolation
+                sh "git log -1 --grep=\"${env.CHANGE_TITLE}\""
+                // ok: scp.yaml.ci.jenkins-groovy-sh-interpolation
+                sh 'echo Deploying "$TARGET_ENV"'
+
+                withCredentials([string(credentialsId: 'api-token', variable: 'API_TOKEN')]) {
+                    // ruleid: scp.yaml.ci.jenkins-credentials-double-quoted-sh
+                    sh "curl -H 'Authorization: Bearer ${API_TOKEN}' https://api.example.com"
+                    // ok: scp.yaml.ci.jenkins-credentials-double-quoted-sh
+                    sh 'curl -H "Authorization: Bearer $API_TOKEN" https://api.example.com'
+                }
+
+                // ruleid: scp.yaml.ci.jenkins-curl-pipe-shell
+                sh 'curl -sSL https://example.com/install.sh | bash'
+                // ok: scp.yaml.ci.jenkins-curl-pipe-shell
+                sh 'curl -fsSLo /tmp/tool.sh https://example.com/install.sh && sha256sum -c tool.sha256'
+            }
+        }
+    }
+}

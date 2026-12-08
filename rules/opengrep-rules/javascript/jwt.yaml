@@ -1,0 +1,20 @@
+# JavaScript/TypeScript JWT validation: expiration check disabled in jsonwebtoken.
+rules:
+  - id: scp.javascript.jwt.expiry-not-checked
+    languages: [javascript, typescript]
+    message: >-
+      JWT verification disables expiration checking (ignoreExpiration: true). Expired or stolen
+      tokens remain valid indefinitely. Remove ignoreExpiration: true and enforce a bounded
+      token lifetime.
+    severity: WARNING
+    metadata:
+      title: JWT expiry validation disabled (ignoreExpiration)
+      category: security
+      cwe: ["CWE-613"]
+      owasp: ["A07:2021 - Identification and Authentication Failures"]
+      confidence: HIGH
+    paths:
+      exclude: ["**/__tests__/**", "**/__mocks__/**", "*.spec.*", "*.test.*", "*.min.js"]
+    pattern-either:
+      - pattern: '$JWT.verify($T, $K, {..., ignoreExpiration: true, ...}, ...)'
+      - pattern: 'verify($T, $K, {..., ignoreExpiration: true, ...}, ...)'

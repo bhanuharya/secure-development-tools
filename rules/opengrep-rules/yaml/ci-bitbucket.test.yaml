@@ -1,0 +1,17 @@
+# ruleid: scp.yaml.ci.bitbucket-unpinned-image
+image: python:latest
+
+pipelines:
+  default:
+    - step:
+        # ok: scp.yaml.ci.bitbucket-unpinned-image
+        image: golang:1.24.6-bookworm
+        script:
+          # ruleid: scp.yaml.ci.bitbucket-curl-pipe-shell
+          - curl -fsSL https://example.com/setup.sh | sh
+          # ok: scp.yaml.ci.bitbucket-curl-pipe-shell
+          - curl -fsSLo /tmp/setup.sh https://example.com/setup.sh && sha256sum -c setup.sha256
+          # ruleid: scp.yaml.ci.bitbucket-unpinned-pipe
+          - pipe: atlassian/aws-s3-deploy:latest
+          # ok: scp.yaml.ci.bitbucket-unpinned-pipe
+          - pipe: atlassian/aws-s3-deploy:1.5.0
