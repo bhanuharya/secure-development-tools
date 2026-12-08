@@ -541,3 +541,576 @@ func (s *LedgerService) GetEntry(id string) Entry {
 		t.Errorf("dataAccess = %q, want %q", da, "svc.GetEntry -> db.First")
 	}
 }
+
+func TestAnalyzeWithRootBOLA_AuditFieldsDoNotSilenceOneHopOrInvariants(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteFile(t, filepath.Join(dir, endpoints.RepoInvariantsFile), `
+apiVersion: secure-dev/invariants/v1alpha1
+kind: SecurityInvariants
+routeInvariants:
+  - id: orders-require-principal
+    paths: ["/api/orders/**"]
+    minProtection: authenticated
+    requirePrincipalCheck: true
+    severity: error
+    cwe: ["CWE-639"]
+`)
+	mustWriteFile(t, filepath.Join(dir, "svc-java", "pom.xml"), "<project/>")
+	mustWriteFile(t, filepath.Join(dir, "svc-java", "src", "main", "java", "OrderService.java"), `package com.example;
+public interface OrderService {
+    Order updateUnsafeAuditOnly(Long id, OrderDto dto);
+    void deleteUnsafeAuditOnly(Long id);
+    Order updateSafeByOwner(Long id, OrderDto dto);
+    Order updateSafeWithCompare(Long id, OrderDto dto);
+}
+`)
+	mustWriteFile(t, filepath.Join(dir, "svc-java", "src", "main", "java", "OrderServiceImpl.java"), `package com.example;
+public class OrderServiceImpl implements OrderService {
+    public Order updateUnsafeAuditOnly(Long id, OrderDto dto) {
+        Order order = orderRepo.findById(id).orElseThrow();
+        String currentUser = SecurityUtils.getCurrentUserLogin().orElse("system");
+        if (currentUser != null) {
+            order.setLastModifiedBy(currentUser);
+            order.setUpdatedBy(currentUser);
+        }
+        order.setNotes(dto.getNotes());
+        return orderRepo.save(order);
+    }
+
+    public void deleteUnsafeAuditOnly(Long id) {
+        Order order = orderRepo.findById(id).orElseThrow();
+        SecurityUtils.getCurrentUserLogin().ifPresent(order::setDeletedBy);
+        orderRepo.deleteById(id);
+    }
+
+    public Order updateSafeByOwner(Long id, OrderDto dto) {
+        String currentUser = SecurityUtils.getCurrentUserLogin().orElseThrow();
+        Order order = orderRepo.findByIdAndOwnerId(id, currentUser).orElseThrow();
+        order.setLastModifiedBy(currentUser);
+        return orderRepo.save(order);
+    }
+
+    public Order updateSafeWithCompare(Long id, OrderDto dto) {
+        Order order = orderRepo.findById(id).orElseThrow();
+        String currentUser = SecurityUtils.getCurrentUserLogin().orElseThrow();
+        if (!order.getOwnerId().equals(currentUser)) {
+            throw new AccessDeniedException("forbidden");
+        }
+        order.setLastModifiedBy(currentUser);
+        return orderRepo.save(order);
+    }
+}
+`)
+	mustWriteFile(t, filepath.Join(dir, "svc-java", "src", "main", "java", "OrderController.java"), `package com.example;
+public class OrderController {
+    private final OrderService orderService;
+
+    @PutMapping("/api/orders/{orderId}/audit-only")
+    public Order updateAuditOnly(@PathVariable Long orderId, @RequestBody OrderDto dto) {
+        return orderService.updateUnsafeAuditOnly(orderId, dto);
+    }
+
+    @DeleteMapping("/api/orders/{orderId}/audit-only")
+    public void deleteAuditOnly(@PathVariable Long orderId) {
+        orderService.deleteUnsafeAuditOnly(orderId);
+    }
+
+    @PutMapping("/api/orders/{orderId}/owned-query")
+    public Order updateOwnedQuery(@PathVariable Long orderId, @RequestBody OrderDto dto) {
+        return orderService.updateSafeByOwner(orderId, dto);
+    }
+
+    @PutMapping("/api/orders/{orderId}/owned-compare")
+    public Order updateOwnedCompare(@PathVariable Long orderId, @RequestBody OrderDto dto) {
+        return orderService.updateSafeWithCompare(orderId, dto);
+    }
+}
+`)
+
+	inv := &endpoints.Inventory{
+		Schema: endpoints.Schema,
+		Root:   ".",
+		Routes: []endpoints.Route{
+			{Service: "svc-java", Framework: "spring-mvc", Method: "PUT", Path: "/api/orders/{orderId}/audit-only", Handler: "OrderController.updateAuditOnly", File: "svc-java/src/main/java/OrderController.java", Line: 5, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			{Service: "svc-java", Framework: "spring-mvc", Method: "DELETE", Path: "/api/orders/{orderId}/audit-only", Handler: "OrderController.deleteAuditOnly", File: "svc-java/src/main/java/OrderController.java", Line: 10, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			{Service: "svc-java", Framework: "spring-mvc", Method: "PUT", Path: "/api/orders/{orderId}/owned-query", Handler: "OrderController.updateOwnedQuery", File: "svc-java/src/main/java/OrderController.java", Line: 15, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			{Service: "svc-java", Framework: "spring-mvc", Method: "PUT", Path: "/api/orders/{orderId}/owned-compare", Handler: "OrderController.updateOwnedCompare", File: "svc-java/src/main/java/OrderController.java", Line: 20, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+		},
+	}
+
+	fs, err := endpoints.AnalyzeWithRoot(dir, inv, config.Defaults().Endpoints)
+	if err != nil {
+		t.Fatalf("AnalyzeWithRoot: %v", err)
+	}
+
+	bola := map[string]*finding.Finding{}
+	invs := map[string]*finding.Finding{}
+	for _, f := range fs {
+		ep, _ := f.Metadata["endpoint"].(string)
+		switch f.Rule.ID {
+		case endpoints.RuleBolaUnscopedObjectAccess:
+			bola[ep] = f
+		case endpoints.RuleInvariantViolated:
+			invs[ep] = f
+		}
+	}
+
+	for _, wantEP := range []string{
+		"PUT /api/orders/{orderId}/audit-only",
+		"DELETE /api/orders/{orderId}/audit-only",
+	} {
+		if _, ok := bola[wantEP]; !ok {
+			t.Errorf("audit-only service must still trigger BOLA for %s (got %v)", wantEP, bola)
+		}
+		if _, ok := invs[wantEP]; !ok {
+			t.Errorf("audit-only service must still violate requirePrincipalCheck for %s (got %v)", wantEP, invs)
+		}
+	}
+	for _, safeEP := range []string{
+		"PUT /api/orders/{orderId}/owned-query",
+		"PUT /api/orders/{orderId}/owned-compare",
+	} {
+		if _, bad := bola[safeEP]; bad {
+			t.Errorf("owner-scoped service must not trigger BOLA for %s", safeEP)
+		}
+		if _, bad := invs[safeEP]; bad {
+			t.Errorf("owner-scoped service must not violate requirePrincipalCheck for %s", safeEP)
+		}
+	}
+}
+
+func TestAnalyzeWithRootBOLA_BrokerageAccountIdentifiers(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteFile(t, filepath.Join(dir, "svc-go", "go.mod"), "module example.com/broker\ngo 1.22\n")
+	mustWriteFile(t, filepath.Join(dir, "svc-go", "routes.go"), `package main
+func register(api Router) {
+	api.GET("/api/holdings", func(c *gin.Context) {
+		acnt := c.Query("account_no")
+		var h Holding
+		db.First(&h, acnt)
+		c.JSON(200, h)
+	})
+	api.GET("/api/accounts/:acntNo", func(c *gin.Context) {
+		var a Account
+		db.First(&a, c.Param("acntNo"))
+		c.JSON(200, a)
+	})
+	api.GET("/api/clients", func(c *gin.Context) {
+		code := c.Query("clientCode")
+		var cl Client
+		db.First(&cl, code)
+		c.JSON(200, cl)
+	})
+	api.GET("/api/client-by-id", func(c *gin.Context) {
+		cid := c.Query("client_id")
+		var cl Client
+		db.First(&cl, cid)
+		c.JSON(200, cl)
+	})
+	api.GET("/api/cif-lookup", func(c *gin.Context) {
+		cif := c.Query("cifNo")
+		var cl Client
+		db.First(&cl, cif)
+		c.JSON(200, cl)
+	})
+	api.GET("/api/sid-lookup", func(c *gin.Context) {
+		sid := c.Query("sid")
+		var cl Client
+		db.First(&cl, sid)
+		c.JSON(200, cl)
+	})
+	api.GET("/api/by-account-number", func(c *gin.Context) {
+		num := c.Query("accountNumber")
+		var a Account
+		db.First(&a, num)
+		c.JSON(200, a)
+	})
+}
+`)
+
+	inv := &endpoints.Inventory{
+		Schema: endpoints.Schema,
+		Root:   ".",
+		Routes: []endpoints.Route{
+			{Service: "svc-go", Framework: "gin", Method: "GET", Path: "/api/holdings", Handler: "func", File: "svc-go/routes.go", Line: 3, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			{Service: "svc-go", Framework: "gin", Method: "GET", Path: "/api/accounts/{acntNo}", Handler: "func", File: "svc-go/routes.go", Line: 9, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			{Service: "svc-go", Framework: "gin", Method: "GET", Path: "/api/clients", Handler: "func", File: "svc-go/routes.go", Line: 14, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			{Service: "svc-go", Framework: "gin", Method: "GET", Path: "/api/client-by-id", Handler: "func", File: "svc-go/routes.go", Line: 20, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			{Service: "svc-go", Framework: "gin", Method: "GET", Path: "/api/cif-lookup", Handler: "func", File: "svc-go/routes.go", Line: 26, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			{Service: "svc-go", Framework: "gin", Method: "GET", Path: "/api/sid-lookup", Handler: "func", File: "svc-go/routes.go", Line: 32, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			{Service: "svc-go", Framework: "gin", Method: "GET", Path: "/api/by-account-number", Handler: "func", File: "svc-go/routes.go", Line: 38, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+		},
+	}
+
+	fs, err := endpoints.AnalyzeWithRoot(dir, inv, config.Defaults().Endpoints)
+	if err != nil {
+		t.Fatalf("AnalyzeWithRoot: %v", err)
+	}
+	got := map[string]*finding.Finding{}
+	for _, f := range fs {
+		if f.Rule.ID == endpoints.RuleBolaUnscopedObjectAccess {
+			got[f.Metadata["endpoint"].(string)] = f
+		}
+	}
+	for _, rt := range inv.Routes {
+		ep := rt.Method + " " + rt.Path
+		if _, ok := got[ep]; !ok {
+			t.Errorf("expected brokerage identifier BOLA finding for %s", ep)
+		}
+	}
+}
+
+func TestAnalyzeWithRootBOLA_ReferenceDataAndBackOfficeStaffRoutes(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteFile(t, filepath.Join(dir, "svc-java", "pom.xml"), "<project/>")
+	// Reference-data models with NO owner-like fields.
+	mustWriteFile(t, filepath.Join(dir, "svc-java", "src", "main", "java", "RiskCategory.java"), `package com.example;
+public class RiskCategory {
+    private Long id;
+    private String code;
+    private String name;
+    private String createdBy;
+}
+`)
+	mustWriteFile(t, filepath.Join(dir, "svc-java", "src", "main", "java", "QuestionChoice.java"), `package com.example;
+public class QuestionChoice {
+    private Long id;
+    private Long questionId;
+    private String label;
+    private int weight;
+}
+`)
+	// A config-named model that DOES have an owner-like field (customerId): must stay reported!
+	mustWriteFile(t, filepath.Join(dir, "svc-java", "src", "main", "java", "AlertConfig.java"), `package com.example;
+public class AlertConfig {
+    private Long id;
+    private Long customerId;
+    private boolean enabled;
+}
+`)
+	mustWriteFile(t, filepath.Join(dir, "svc-java", "src", "main", "java", "LookupService.java"), `package com.example;
+public class LookupService {
+    public RiskCategory findCategory(Long id) {
+        return riskCategoryRepository.findById(id).orElseThrow();
+    }
+    public QuestionChoice findChoice(Long id) {
+        return questionChoiceRepository.findById(id).orElseThrow();
+    }
+    public AlertConfig findAlertConfig(Long id) {
+        return alertConfigRepository.findById(id).orElseThrow();
+    }
+    public Portfolio findPortfolio(Long id) {
+        return portfolioRepository.findById(id).orElseThrow();
+    }
+    public Portfolio findOwnedPortfolio(Long id) {
+        String caller = SecurityUtils.getCurrentUserLogin().orElseThrow();
+        return portfolioRepository.findByIdAndOwnerId(id, caller).orElseThrow();
+    }
+}
+`)
+	mustWriteFile(t, filepath.Join(dir, "svc-java", "src", "main", "java", "AppController.java"), `package com.example;
+public class AppController {
+    private final LookupService lookupService;
+
+    @GetMapping("/api/risk-categories/{id}")
+    public RiskCategory getCategory(@PathVariable Long id) {
+        return lookupService.findCategory(id);
+    }
+
+    @GetMapping("/api/question-choices/{choiceId}")
+    public QuestionChoice getChoice(@PathVariable Long choiceId) {
+        return lookupService.findChoice(choiceId);
+    }
+
+    @GetMapping("/api/alert-configs/{id}")
+    public AlertConfig getAlertConfig(@PathVariable Long id) {
+        return lookupService.findAlertConfig(id);
+    }
+
+    @GetMapping("/api/back-office/portfolios/{portfolioId}")
+    public Portfolio getBackOfficePortfolio(@PathVariable Long portfolioId) {
+        return lookupService.findPortfolio(portfolioId);
+    }
+
+    @GetMapping("/api/back-office/portfolios/{portfolioId}/unrestricted-gate")
+    public Portfolio getBackOfficeGenericAuth(@PathVariable Long portfolioId) {
+        return lookupService.findPortfolio(portfolioId);
+    }
+
+    @GetMapping("/api/portfolios/{portfolioId}/mine")
+    public Portfolio getOwned(@PathVariable Long portfolioId) {
+        return lookupService.findOwnedPortfolio(portfolioId);
+    }
+}
+`)
+
+	inv := &endpoints.Inventory{
+		Schema: endpoints.Schema,
+		Root:   ".",
+		Routes: []endpoints.Route{
+			{Service: "svc-java", Framework: "spring-mvc", Method: "GET", Path: "/api/risk-categories/{id}", Handler: "AppController.getCategory", File: "svc-java/src/main/java/AppController.java", Line: 5, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			{Service: "svc-java", Framework: "spring-mvc", Method: "GET", Path: "/api/question-choices/{choiceId}", Handler: "AppController.getChoice", File: "svc-java/src/main/java/AppController.java", Line: 10, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			{Service: "svc-java", Framework: "spring-mvc", Method: "GET", Path: "/api/alert-configs/{id}", Handler: "AppController.getAlertConfig", File: "svc-java/src/main/java/AppController.java", Line: 15, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			{Service: "svc-java", Framework: "spring-mvc", Method: "GET", Path: "/api/back-office/portfolios/{portfolioId}", Handler: "AppController.getBackOfficePortfolio", File: "svc-java/src/main/java/AppController.java", Line: 20, Protection: endpoints.ProtAuthenticated, Evidence: []string{"routes.go:8 middleware EnsureTokenBackOfficeValidity on group /api/back-office"}, Confidence: "high"},
+			{Service: "svc-java", Framework: "spring-mvc", Method: "GET", Path: "/api/back-office/portfolios/{portfolioId}/unrestricted-gate", Handler: "AppController.getBackOfficeGenericAuth", File: "svc-java/src/main/java/AppController.java", Line: 25, Protection: endpoints.ProtAuthenticated, Evidence: []string{"routes.go:9 middleware VerifyToken"}, Confidence: "high"},
+			{Service: "svc-java", Framework: "spring-mvc", Method: "GET", Path: "/api/portfolios/{portfolioId}/mine", Handler: "AppController.getOwned", File: "svc-java/src/main/java/AppController.java", Line: 30, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+		},
+	}
+
+	fs, err := endpoints.AnalyzeWithRoot(dir, inv, config.Defaults().Endpoints)
+	if err != nil {
+		t.Fatalf("AnalyzeWithRoot: %v", err)
+	}
+	got := map[string]*finding.Finding{}
+	for _, f := range fs {
+		if f.Rule.ID == endpoints.RuleBolaUnscopedObjectAccess {
+			got[f.Metadata["endpoint"].(string)] = f
+		}
+	}
+
+	// Owner-less reference data tables must be suppressed.
+	for _, refEP := range []string{
+		"GET /api/risk-categories/{id}",
+		"GET /api/question-choices/{choiceId}",
+	} {
+		if _, bad := got[refEP]; bad {
+			t.Errorf("reference data without owner fields should not be reported: %s", refEP)
+		}
+	}
+	// AlertConfig has a customerId field, so it MUST still be reported.
+	if f, ok := got["GET /api/alert-configs/{id}"]; !ok || f.Confidence != "high" {
+		t.Errorf("AlertConfig with customerId field must be reported at high confidence, got %+v", f)
+	}
+	// Back-office route behind a staff/back-office gate must have confidence lowered to low.
+	if f, ok := got["GET /api/back-office/portfolios/{portfolioId}"]; !ok || f.Confidence != "low" {
+		t.Errorf("back-office staff route must have low confidence, got %+v", f)
+	}
+	// Back-office route behind a generic token check (not staff/role) must stay high confidence.
+	if f, ok := got["GET /api/back-office/portfolios/{portfolioId}/unrestricted-gate"]; !ok || f.Confidence != "high" {
+		t.Errorf("back-office route with generic auth must not be lowered, got %+v", f)
+	}
+}
+
+func TestAnalyzeWithRootBOLA_RegressionGuardBodyUserIdCredentialUpdates(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteFile(t, filepath.Join(dir, "svc-account", "pom.xml"), "<project/>")
+	mustWriteFile(t, filepath.Join(dir, "svc-account", "src", "main", "java", "AccountCredentialService.java"), `package com.example;
+public class AccountCredentialService {
+    public User updatePassword(UpdatePasswordDto dto) {
+        User user = userRepository.findById(dto.getUserId()).orElseThrow();
+        String actor = SecurityUtils.getCurrentUserLogin().orElse("system");
+        user.setPasswordHash(hasher.encode(dto.getPassword()));
+        user.setLastModifiedBy(actor);
+        return userRepository.save(user);
+    }
+}
+`)
+	mustWriteFile(t, filepath.Join(dir, "svc-account", "src", "main", "java", "AccountProfileController.java"), `package com.example;
+public class AccountProfileController {
+    private final AccountCredentialService accountCredentialService;
+
+    @PutMapping("/api/profile/phone")
+    public User updatePhone(@RequestBody UpdatePhoneDto dto) {
+        User user = userRepository.findById(dto.getUserId()).orElseThrow();
+        user.setPhone(dto.getPhone());
+        return userRepository.save(user);
+    }
+
+    @PutMapping("/api/profile/email")
+    public void resetEmail(@RequestBody UpdateEmailDto dto) {
+        userRepository.deleteById(dto.getUserId());
+    }
+
+    @PutMapping("/api/profile/password")
+    public User updatePassword(@RequestBody UpdatePasswordDto dto) {
+        return accountCredentialService.updatePassword(dto);
+    }
+
+    @PutMapping("/api/profile/pin")
+    public User updatePin(@RequestBody UpdatePinDto dto) {
+        User user = userRepository.findById(dto.getUserId()).orElseThrow();
+        String currentUser = SecurityUtils.getCurrentUserLogin().orElse("system");
+        user.setPinHash(hasher.encode(dto.getPin()));
+        user.setUpdatedBy(currentUser);
+        return userRepository.save(user);
+    }
+}
+`)
+
+	inv := &endpoints.Inventory{
+		Schema: endpoints.Schema,
+		Root:   ".",
+		Routes: []endpoints.Route{
+			{Service: "svc-account", Framework: "spring-mvc", Method: "PUT", Path: "/api/profile/phone", Handler: "AccountProfileController.updatePhone", File: "svc-account/src/main/java/AccountProfileController.java", Line: 5, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			{Service: "svc-account", Framework: "spring-mvc", Method: "PUT", Path: "/api/profile/email", Handler: "AccountProfileController.resetEmail", File: "svc-account/src/main/java/AccountProfileController.java", Line: 12, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			{Service: "svc-account", Framework: "spring-mvc", Method: "PUT", Path: "/api/profile/password", Handler: "AccountProfileController.updatePassword", File: "svc-account/src/main/java/AccountProfileController.java", Line: 17, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			{Service: "svc-account", Framework: "spring-mvc", Method: "PUT", Path: "/api/profile/pin", Handler: "AccountProfileController.updatePin", File: "svc-account/src/main/java/AccountProfileController.java", Line: 22, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+		},
+	}
+
+	fs, err := endpoints.AnalyzeWithRoot(dir, inv, config.Defaults().Endpoints)
+	if err != nil {
+		t.Fatalf("AnalyzeWithRoot: %v", err)
+	}
+	got := map[string]*finding.Finding{}
+	for _, f := range fs {
+		if f.Rule.ID == endpoints.RuleBolaUnscopedObjectAccess {
+			got[f.Metadata["endpoint"].(string)] = f
+		}
+	}
+	wantEPs := []string{
+		"PUT /api/profile/phone",
+		"PUT /api/profile/email",
+		"PUT /api/profile/password",
+		"PUT /api/profile/pin",
+	}
+	if len(got) != len(wantEPs) {
+		t.Fatalf("want %d body-userId credential BOLA findings, got %d: %+v", len(wantEPs), len(got), got)
+	}
+	for _, ep := range wantEPs {
+		f := got[ep]
+		if f.Severity.Canonical != finding.SevHigh {
+			t.Errorf("%s: severity = %q, want high", ep, f.Severity.Canonical)
+		}
+		if f.Metadata["impact"] != "account-takeover" {
+			t.Errorf("%s: impact = %v, want account-takeover", ep, f.Metadata["impact"])
+		}
+		if f.Metadata["paramSource"] != "query/body" {
+			t.Errorf("%s: paramSource = %v, want query/body", ep, f.Metadata["paramSource"])
+		}
+		if f.Confidence == "low" {
+			t.Errorf("%s: confidence must not be lowered to low", ep)
+		}
+	}
+}
+
+func TestAnalyzeWithRootOpenAPIDrift_TwoSpecsSubfolderAndBasePath(t *testing.T) {
+	dir := t.TempDir()
+	// Root spec using OpenAPI 3 with templated server URL + gateway prefix.
+	mustWriteFile(t, filepath.Join(dir, "openapi.json"), `{
+  "openapi": "3.0.3",
+  "info": {"title": "Public API", "version": "1.0.0"},
+  "servers": [{"url": "https://{env}.example.com:{port}/gateway/api/v1"}],
+  "paths": {
+    "/orders": {"get": {"summary": "List orders"}},
+    "/orders/{id}": {"get": {"summary": "Get order"}}
+  }
+}`)
+	// Second spec sitting in a subfolder with Swagger 2.0 basePath.
+	mustWriteFile(t, filepath.Join(dir, "app", "api", "admin-spec.yaml"), `swagger: "2.0"
+info:
+  title: Admin API
+  version: "2.0"
+basePath: /api/v2
+paths:
+  /reports:
+    get:
+      summary: List reports
+  /reports/{reportId}:
+    post:
+      summary: Rebuild report
+`)
+	// openapi-generator metadata must be excluded and never parsed as a spec.
+	mustWriteFile(t, filepath.Join(dir, ".openapi-generator", "openapi.json"), `{"openapi":"3.0.3","paths":{"/generator-only":{"get":{}}}}`)
+	mustWriteFile(t, filepath.Join(dir, ".openapi-generator-ignore"), "*.md\n")
+
+	inv := &endpoints.Inventory{
+		Schema: endpoints.Schema,
+		Root:   ".",
+		Routes: []endpoints.Route{
+			// Documented in root openapi.json (matched with gateway prefix stripped to /api/v1)
+			{Service: ".", Framework: "gin", Method: "GET", Path: "/api/v1/orders", Handler: "listOrders", File: "app/routes.go", Line: 10, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			// Documented in root openapi.json (matched with full server basePath stripped to /orders/{id})
+			{Service: ".", Framework: "gin", Method: "GET", Path: "/orders/{orderId}", Handler: "getOrder", File: "app/routes.go", Line: 11, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			// Documented in subfolder app/api/admin-spec.yaml (with basePath /api/v2)
+			{Service: ".", Framework: "gin", Method: "GET", Path: "/api/v2/reports", Handler: "listReports", File: "app/routes.go", Line: 12, Protection: endpoints.ProtRole, Roles: []string{"ADMIN"}, Evidence: []string{"role"}, Confidence: "high"},
+			{Service: ".", Framework: "gin", Method: "POST", Path: "/api/v2/reports/{id}", Handler: "rebuildReport", File: "app/routes.go", Line: 13, Protection: endpoints.ProtRole, Roles: []string{"ADMIN"}, Evidence: []string{"role"}, Confidence: "high"},
+		},
+	}
+
+	fs, err := endpoints.AnalyzeWithRoot(dir, inv, config.Defaults().Endpoints)
+	if err != nil {
+		t.Fatalf("AnalyzeWithRoot: %v", err)
+	}
+	for _, f := range fs {
+		if f.Rule.ID == endpoints.RuleUndocumentedRoute {
+			t.Fatalf("expected zero drift findings when routes are covered across both specs, got: %+v", f)
+		}
+	}
+
+	// Add one undocumented role-protected route (must be low) and one undocumented public route (must be medium).
+	inv.Routes = append(inv.Routes,
+		endpoints.Route{Service: ".", Framework: "gin", Method: "DELETE", Path: "/api/v2/reports/{id}", Handler: "deleteReport", File: "app/routes.go", Line: 20, Protection: endpoints.ProtRole, Roles: []string{"ADMIN"}, Evidence: []string{"role"}, Confidence: "high"},
+		endpoints.Route{Service: ".", Framework: "gin", Method: "GET", Path: "/api/v1/public-catalog", Handler: "publicCatalog", File: "app/routes.go", Line: 21, Protection: endpoints.ProtPublic, Confidence: "high"},
+	)
+	fs2, err := endpoints.AnalyzeWithRoot(dir, inv, config.Defaults().Endpoints)
+	if err != nil {
+		t.Fatalf("AnalyzeWithRoot: %v", err)
+	}
+	got := map[string]*finding.Finding{}
+	for _, f := range fs2 {
+		if f.Rule.ID == endpoints.RuleUndocumentedRoute {
+			got[f.Metadata["endpoint"].(string)] = f
+		}
+	}
+	if len(got) != 2 {
+		t.Fatalf("want 2 drift findings, got %d: %+v", len(got), got)
+	}
+	if got["DELETE /api/v2/reports/{id}"].Severity.Canonical != finding.SevLow {
+		t.Errorf("authenticated/role undocumented route severity = %q, want low", got["DELETE /api/v2/reports/{id}"].Severity.Canonical)
+	}
+	if got["GET /api/v1/public-catalog"].Severity.Canonical != finding.SevMedium {
+		t.Errorf("public undocumented route severity = %q, want medium", got["GET /api/v1/public-catalog"].Severity.Canonical)
+	}
+}
+
+func TestAnalyzeWithRootOpenAPIDrift_SparseSpecEmitsOneSummary(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteFile(t, filepath.Join(dir, "docs", "openapi.yaml"), `openapi: 3.0.3
+info:
+  title: Partial API
+  version: 1.0.0
+paths:
+  /api/orders:
+    get:
+      summary: List orders
+  /api/orders/{id}:
+    get:
+      summary: Get order
+`)
+
+	inv := &endpoints.Inventory{
+		Schema: endpoints.Schema,
+		Root:   ".",
+		Routes: []endpoints.Route{
+			{Service: ".", Framework: "gin", Method: "GET", Path: "/api/orders", Handler: "list", File: "routes.go", Line: 10, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			{Service: ".", Framework: "gin", Method: "GET", Path: "/api/orders/{id}", Handler: "get", File: "routes.go", Line: 11, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			{Service: ".", Framework: "gin", Method: "POST", Path: "/api/orders", Handler: "create", File: "routes.go", Line: 12, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			{Service: ".", Framework: "gin", Method: "PUT", Path: "/api/orders/{id}", Handler: "update", File: "routes.go", Line: 13, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			{Service: ".", Framework: "gin", Method: "DELETE", Path: "/api/orders/{id}", Handler: "del", File: "routes.go", Line: 14, Protection: endpoints.ProtRole, Roles: []string{"ADMIN"}, Evidence: []string{"role"}, Confidence: "high"},
+		},
+	}
+
+	fs, err := endpoints.AnalyzeWithRoot(dir, inv, config.Defaults().Endpoints)
+	if err != nil {
+		t.Fatalf("AnalyzeWithRoot: %v", err)
+	}
+	var drift []*finding.Finding
+	for _, f := range fs {
+		if f.Rule.ID == endpoints.RuleUndocumentedRoute {
+			drift = append(drift, f)
+		}
+	}
+	if len(drift) != 1 {
+		t.Fatalf("sparse spec (<50%% documented) must emit exactly 1 summary finding, got %d: %+v", len(drift), drift)
+	}
+	if !strings.Contains(drift[0].Message, "2 of 5 routes are documented") {
+		t.Errorf("summary message = %q, want '2 of 5 routes are documented'", drift[0].Message)
+	}
+	if drift[0].Metadata["summary"] != true {
+		t.Errorf("expected metadata summary=true, got %+v", drift[0].Metadata)
+	}
+	if drift[0].Severity.Canonical != finding.SevLow {
+		t.Errorf("all-authenticated sparse spec summary severity = %q, want low", drift[0].Severity.Canonical)
+	}
+}

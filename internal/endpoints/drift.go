@@ -1,6 +1,7 @@
 package endpoints
 
 import (
+	"bytes"
 	"fmt"
 	"net/url"
 	"os"
@@ -32,7 +33,7 @@ type openAPIDoc struct {
 type parsedOpenAPISpec struct {
 	relPath   string
 	scope     string          // "." for repo root, or service directory prefix (e.g. "svc-orders")
-	basePaths []string        // normalized non-empty base paths (e.g. "/api/v1")
+	basePaths []string        // normalized non-empty base paths and gateway suffixes (e.g. "/api/v1")
 	ops       map[string]bool // "METHOD /norm/path" -> true
 	pathsAny  map[string]bool // "/norm/path" -> true (any documented method)
 }
@@ -40,6 +41,7 @@ type parsedOpenAPISpec struct {
 var (
 	driftParamBraceRe = regexp.MustCompile(`\{[^/}]+\}`)
 	driftParamColonRe = regexp.MustCompile(`/:([A-Za-z_][A-Za-z0-9_-]*)`)
+	serverPortVarRe   = regexp.MustCompile(`:\{[^/}]+\}`)
 	serverVarRe       = regexp.MustCompile(`\{[^/}]+\}`)
 
 	// operationalOrDocsPathRe skips health probes, metrics, version/status
@@ -59,6 +61,21 @@ var (
 		"head":    "HEAD",
 		"options": "OPTIONS",
 		"trace":   "TRACE",
+	}
+
+	nonSpecBasenames = map[string]bool{
+		"endpoints-openapi.json": true,
+		"package.json":           true,
+		"package-lock.json":      true,
+		"npm-shrinkwrap.json":    true,
+		"pnpm-lock.yaml":         true,
+		"composer.json":          true,
+		"composer.lock":          true,
+		"tsconfig.json":          true,
+		"jsconfig.json":          true,
+		"renovate.json":          true,
+		".eslintrc.json":         true,
+		".prettierrc.json":       true,
 	}
 )
 
@@ -89,7 +106,7 @@ func analyzeOpenAPIDrift(root string, inv *Inventory) []*finding.Finding {
 	var out []*finding.Finding
 	for _, svc := range services {
 		routes := byService[svc]
-		applicable := specsForService(specs, svc, routes)
+		applicable := specsForService(specs, svc, services, routes)
 		if len(applicable) == 0 {
 			continue
 		}
@@ -105,14 +122,39 @@ func analyzeOpenAPIDrift(root string, inv *Inventory) []*finding.Finding {
 		if len(boundSpecs) == 0 {
 			continue
 		}
-		primarySpec := boundSpecs[0].relPath
+
+		var checkable []Route
 		for _, rt := range routes {
-			if shouldSkipDriftRoute(rt) {
-				continue
+			if !shouldSkipDriftRoute(rt) {
+				checkable = append(checkable, rt)
 			}
+		}
+		if len(checkable) == 0 {
+			continue
+		}
+
+		var undocumented []Route
+		documented := 0
+		for _, rt := range checkable {
 			if routeDocumentedInAny(rt, boundSpecs) {
-				continue
+				documented++
+			} else {
+				undocumented = append(undocumented, rt)
 			}
+		}
+		if len(undocumented) == 0 {
+			continue
+		}
+
+		// When specs document less than half of the service's checkable routes,
+		// emit one summary finding per service instead of per-route noise.
+		if documented*2 < len(checkable) {
+			out = append(out, sparseSpecSummaryFinding(svc, boundSpecs, documented, len(checkable), undocumented))
+			continue
+		}
+
+		primarySpec := boundSpecs[0].relPath
+		for _, rt := range undocumented {
 			out = append(out, undocumentedRouteFinding(rt, primarySpec))
 		}
 	}
@@ -124,26 +166,45 @@ func specHasPathOverlap(spec parsedOpenAPISpec, routes []Route) bool {
 		if shouldSkipDriftRoute(rt) {
 			continue
 		}
-		candidates := []string{rt.Path}
-		if rt.ExternalPath != "" && rt.ExternalPath != rt.Path {
-			candidates = append(candidates, rt.ExternalPath)
+		if specMatchesRoutePath(spec, rt) {
+			return true
 		}
-		for _, rawPath := range candidates {
-			norm := normalizeDriftPath(rawPath)
-			if spec.pathsAny[norm] {
+	}
+	return false
+}
+
+func specMatchesRoutePath(spec parsedOpenAPISpec, rt Route) bool {
+	for _, norm := range routeCandidateNormPaths(rt) {
+		if spec.pathsAny[norm] {
+			return true
+		}
+		for _, bp := range spec.basePaths {
+			if spec.pathsAny[joinBasePath(bp, norm)] {
 				return true
 			}
-			for _, bp := range spec.basePaths {
-				if spec.pathsAny[joinBasePath(bp, norm)] {
-					return true
-				}
-				if trimmed, ok := trimBasePath(norm, bp); ok && spec.pathsAny[trimmed] {
-					return true
-				}
+			if trimmed, ok := trimBasePath(norm, bp); ok && spec.pathsAny[trimmed] {
+				return true
 			}
 		}
 	}
 	return false
+}
+
+func routeCandidateNormPaths(rt Route) []string {
+	raws := []string{rt.Path}
+	if rt.ExternalPath != "" && rt.ExternalPath != rt.Path {
+		raws = append(raws, rt.ExternalPath)
+	}
+	out := make([]string, 0, len(raws))
+	seen := map[string]bool{}
+	for _, r := range raws {
+		norm := normalizeDriftPath(r)
+		if !seen[norm] {
+			seen[norm] = true
+			out = append(out, norm)
+		}
+	}
+	return out
 }
 
 func shouldSkipDriftRoute(rt Route) bool {
@@ -166,13 +227,9 @@ func shouldSkipDriftRoute(rt Route) bool {
 }
 
 func routeDocumentedInAny(rt Route, specs []parsedOpenAPISpec) bool {
-	candidates := []string{rt.Path}
-	if rt.ExternalPath != "" && rt.ExternalPath != rt.Path {
-		candidates = append(candidates, rt.ExternalPath)
-	}
+	norms := routeCandidateNormPaths(rt)
 	for _, spec := range specs {
-		for _, rawPath := range candidates {
-			norm := normalizeDriftPath(rawPath)
+		for _, norm := range norms {
 			if spec.matches(rt.Method, norm) {
 				return true
 			}
@@ -196,30 +253,64 @@ func (s parsedOpenAPISpec) matches(method, normPath string) bool {
 	return s.ops[method+" "+normPath]
 }
 
-func specsForService(specs []parsedOpenAPISpec, svc string, routes []Route) []parsedOpenAPISpec {
-	var local, rootSpecs []parsedOpenAPISpec
+// specsForService returns every OpenAPI/Swagger spec applicable to svc,
+// including specs in subfolders (e.g. openapi.json at root and
+// app/api/openapi.yaml). In a monorepo, specs inside another service's
+// directory are kept scoped to that service.
+func specsForService(specs []parsedOpenAPISpec, svc string, allServices []string, routes []Route) []parsedOpenAPISpec {
 	svcNorm := filepath.ToSlash(filepath.Clean(strings.TrimSpace(svc)))
+	var out []parsedOpenAPISpec
+	seen := map[string]bool{}
+	add := func(sp parsedOpenAPISpec) {
+		if !seen[sp.relPath] {
+			seen[sp.relPath] = true
+			out = append(out, sp)
+		}
+	}
+
+	belongsToOtherService := func(relPath string) bool {
+		for _, other := range allServices {
+			otherNorm := filepath.ToSlash(filepath.Clean(strings.TrimSpace(other)))
+			if otherNorm == "" || otherNorm == "." || otherNorm == svcNorm {
+				continue
+			}
+			if relPath == otherNorm || strings.HasPrefix(relPath, otherNorm+"/") {
+				return true
+			}
+		}
+		return false
+	}
+
+	if svcNorm == "" || svcNorm == "." {
+		for _, sp := range specs {
+			if !belongsToOtherService(sp.relPath) {
+				add(sp)
+			}
+		}
+		return out
+	}
+
 	for _, sp := range specs {
-		if sp.scope == "." {
-			rootSpecs = append(rootSpecs, sp)
+		if sp.relPath == svcNorm || strings.HasPrefix(sp.relPath, svcNorm+"/") {
+			add(sp)
 			continue
 		}
-		if svcNorm != "" && svcNorm != "." && (svcNorm == sp.scope || strings.HasPrefix(svcNorm, sp.scope+"/")) {
-			local = append(local, sp)
+		if sp.scope == svcNorm || strings.HasPrefix(svcNorm, sp.scope+"/") {
+			add(sp)
 			continue
 		}
-		// Match if any route in this service lives under the spec's scope directory.
+		if sp.scope == "." && !belongsToOtherService(sp.relPath) {
+			add(sp)
+			continue
+		}
 		for _, rt := range routes {
-			if rt.File == sp.scope || strings.HasPrefix(rt.File, sp.scope+"/") {
-				local = append(local, sp)
+			if sp.scope != "." && (rt.File == sp.scope || strings.HasPrefix(rt.File, sp.scope+"/")) {
+				add(sp)
 				break
 			}
 		}
 	}
-	if len(local) > 0 {
-		return local
-	}
-	return rootSpecs
+	return out
 }
 
 func discoverOpenAPISpecs(absRoot string) []parsedOpenAPISpec {
@@ -246,7 +337,7 @@ func discoverOpenAPISpecs(absRoot string) []parsedOpenAPISpec {
 			return nil
 		}
 		raw, ok := readConfinedFile(absRoot, relSlash)
-		if !ok {
+		if !ok || !looksLikeOpenAPISpec(raw) {
 			return nil
 		}
 		spec, ok := parseOpenAPISpec(relSlash, raw)
@@ -264,7 +355,8 @@ func discoverOpenAPISpecs(absRoot string) []parsedOpenAPISpec {
 
 func isSkippedOpenAPIDir(name string) bool {
 	switch strings.ToLower(name) {
-	case ".git", ".secure-dev", "node_modules", "vendor", "target", "dist", "build",
+	case ".git", ".secure-dev", ".openapi-generator",
+		"node_modules", "vendor", "target", "dist", "build",
 		"out", "reports", "test", "tests", "__tests__", "testdata", "fixtures",
 		"examples", "example", "samples", ".venv", "venv", "bin", "obj",
 		".idea", ".gradle", ".mvn":
@@ -275,30 +367,16 @@ func isSkippedOpenAPIDir(name string) bool {
 
 func isCandidateOpenAPIFilename(relSlash string) bool {
 	base := strings.ToLower(filepath.Base(relSlash))
-	// Never treat sdt's own exported inventory as a hand-authored API spec.
-	if base == "endpoints-openapi.json" {
+	if nonSpecBasenames[base] || strings.HasPrefix(base, ".openapi-generator") {
 		return false
 	}
 	ext := filepath.Ext(base)
-	if ext != ".yaml" && ext != ".yml" && ext != ".json" {
-		return false
-	}
-	stem := strings.TrimSuffix(base, ext)
-	switch stem {
-	case "openapi", "swagger", "openapi-spec", "api-spec":
-		return true
-	}
-	if strings.Contains(stem, "openapi") || strings.Contains(stem, "swagger") {
-		return true
-	}
-	if stem == "api" {
-		dir := strings.ToLower(filepath.Base(filepath.Dir(filepath.FromSlash(relSlash))))
-		switch dir {
-		case "api", "docs", "doc", "spec", "specs", "openapi", "swagger":
-			return true
-		}
-	}
-	return false
+	return ext == ".yaml" || ext == ".yml" || ext == ".json"
+}
+
+func looksLikeOpenAPISpec(raw []byte) bool {
+	return bytes.Contains(raw, []byte("paths")) &&
+		(bytes.Contains(raw, []byte("openapi")) || bytes.Contains(raw, []byte("swagger")))
 }
 
 func parseOpenAPISpec(relSlash string, raw []byte) (parsedOpenAPISpec, bool) {
@@ -314,13 +392,25 @@ func parseOpenAPISpec(relSlash string, raw []byte) (parsedOpenAPISpec, bool) {
 
 	baseSet := map[string]bool{}
 	var basePaths []string
-	addBase := func(rawBP string) {
-		bp := extractServerBasePath(rawBP)
+	addBasePath := func(bp string) {
 		if bp == "" || bp == "/" || baseSet[bp] {
 			return
 		}
 		baseSet[bp] = true
 		basePaths = append(basePaths, bp)
+	}
+	addBase := func(rawBP string) {
+		bp := extractServerBasePath(rawBP)
+		if bp == "" || bp == "/" {
+			return
+		}
+		addBasePath(bp)
+		// Also record trailing suffixes when a server URL includes a gateway
+		// prefix ahead of the app's own base path (e.g. "/gateway/api/v1" -> "/api/v1").
+		parts := strings.Split(strings.Trim(bp, "/"), "/")
+		for i := 1; i < len(parts); i++ {
+			addBasePath("/" + strings.Join(parts[i:], "/"))
+		}
 	}
 	if doc.BasePath != "" {
 		addBase(doc.BasePath)
@@ -348,6 +438,10 @@ func parseOpenAPISpec(relSlash string, raw []byte) (parsedOpenAPISpec, bool) {
 				full := joinBasePath(bp, norm)
 				ops[method+" "+full] = true
 				pathsAny[full] = true
+				if stripped, ok := trimBasePath(norm, bp); ok {
+					ops[method+" "+stripped] = true
+					pathsAny[stripped] = true
+				}
 			}
 		}
 	}
@@ -369,12 +463,28 @@ func extractServerBasePath(rawURL string) string {
 	if u == "" {
 		return ""
 	}
-	// Replace OpenAPI server URL template variables (`https://{env}.example.com/api/v1`)
-	// with a valid host placeholder so url.Parse cleanly isolates the path.
-	sanitized := serverVarRe.ReplaceAllString(u, "placeholder")
-	if strings.HasPrefix(sanitized, "/") {
-		return normalizeDriftPath(sanitized)
+	if strings.HasPrefix(u, "/") && !strings.HasPrefix(u, "//") {
+		return normalizeDriftPath(u)
 	}
+	// Replace scheme/host/port template variables without altering path variables
+	// so URLs like `{protocol}://{host}:{port}/api/v1` parse cleanly.
+	if schemeIdx := strings.Index(u, "://"); schemeIdx >= 0 {
+		rest := u[schemeIdx+3:]
+		slashIdx := strings.IndexByte(rest, '/')
+		if slashIdx < 0 {
+			return ""
+		}
+		pathPart := rest[slashIdx:]
+		if q := strings.IndexAny(pathPart, "?#"); q >= 0 {
+			pathPart = pathPart[:q]
+		}
+		if pathPart == "" || pathPart == "/" {
+			return ""
+		}
+		return normalizeDriftPath(pathPart)
+	}
+	sanitized := serverPortVarRe.ReplaceAllString(u, ":80")
+	sanitized = serverVarRe.ReplaceAllString(sanitized, "placeholder")
 	parsed, err := url.Parse(sanitized)
 	if err != nil {
 		return ""
@@ -414,7 +524,7 @@ func specScopeDir(relSlash string) string {
 	for {
 		base := strings.ToLower(filepath.Base(dir))
 		switch base {
-		case "docs", "doc", "api", "apis", "spec", "specs", "openapi", "swagger", "static", "public", "resources":
+		case "docs", "doc", "api", "apis", "spec", "specs", "openapi", "swagger", "static", "public", "resources", "generated":
 			parent := filepath.ToSlash(filepath.Dir(filepath.FromSlash(dir)))
 			if parent == dir || parent == "" || parent == "." {
 				return "."
@@ -478,13 +588,76 @@ func trimBasePath(routePath, basePath string) (string, bool) {
 }
 
 func undocumentedRouteFinding(rt Route, specFile string) *finding.Finding {
+	severity := "warning" // canonical medium for public or unknown routes
+	if rt.Protection == ProtAuthenticated || rt.Protection == ProtRole {
+		severity = "low"
+	}
 	msg := fmt.Sprintf("%s %s is implemented in code but missing from OpenAPI specification %s. Undocumented (shadow) endpoints bypass API gateway schema validation, rate limiting, and security review (OWASP API9). Add the operation to %s or remove the route if obsolete.",
 		rt.Method, rt.shownPath(), specFile, specFile)
 	f := newConventionFinding(rt, RuleUndocumentedRoute,
 		"Implemented route is missing from the OpenAPI specification",
 		fmt.Sprintf("Document this operation in %s (including its auth scheme and parameters), or remove the route if it is an unused or legacy endpoint.", specFile),
-		[]string{"CWE-1059"}, "warning", msg)
+		[]string{"CWE-1059"}, severity, msg)
 	f.Confidence = "medium"
 	f.Metadata["specFile"] = specFile
+	return f
+}
+
+func sparseSpecSummaryFinding(svc string, boundSpecs []parsedOpenAPISpec, documented, total int, undocumented []Route) *finding.Finding {
+	primarySpec := boundSpecs[0].relPath
+	specPaths := make([]string, 0, len(boundSpecs))
+	for _, sp := range boundSpecs {
+		specPaths = append(specPaths, sp.relPath)
+	}
+
+	severity := "low"
+	for _, rt := range undocumented {
+		if rt.Protection != ProtAuthenticated && rt.Protection != ProtRole {
+			severity = "warning"
+			break
+		}
+	}
+
+	var msg string
+	if svc != "" && svc != "." {
+		msg = fmt.Sprintf("%d of %d routes are documented for service %s across %s (%d undocumented). OpenAPI coverage is below half of implemented routes; update the specification or remove obsolete routes so gateway validation and security review cover the full surface (OWASP API9).",
+			documented, total, svc, strings.Join(specPaths, ", "), len(undocumented))
+	} else {
+		msg = fmt.Sprintf("%d of %d routes are documented across %s (%d undocumented). OpenAPI coverage is below half of implemented routes; update the specification or remove obsolete routes so gateway validation and security review cover the full surface (OWASP API9).",
+			documented, total, strings.Join(specPaths, ", "), len(undocumented))
+	}
+
+	line := 1
+	f := &finding.Finding{
+		SchemaVersion: finding.SchemaVersion,
+		Scanner:       finding.ScannerID{Adapter: "endpoints", Tool: "endpoints"},
+		Category:      finding.CatSAST,
+		Rule: finding.Rule{
+			ID:   RuleUndocumentedRoute,
+			Name: "OpenAPI specification covers less than half of implemented routes",
+			Help: fmt.Sprintf("Bring %s up to date with all implemented routes (including auth schemes and parameters), or remove obsolete routes.", strings.Join(specPaths, ", ")),
+			CWE:  []string{"CWE-1059"},
+		},
+		Severity:      finding.MapSeverity(severity),
+		Confidence:    "medium",
+		Message:       msg,
+		Location:      &finding.Location{Path: primarySpec, StartLine: &line, EndLine: &line},
+		BaselineState: finding.StateUnknown,
+		Redaction:     finding.Redaction{Applied: true},
+		Metadata: map[string]any{
+			"endpoint":           svc,
+			"service":            svc,
+			"specFile":           primarySpec,
+			"specFiles":          specPaths,
+			"documentedRoutes":   documented,
+			"totalRoutes":        total,
+			"undocumentedRoutes": len(undocumented),
+			"summary":            true,
+		},
+	}
+	f.Fingerprint = finding.Fingerprint{
+		Algorithm: finding.FingerprintVersion,
+		Value:     finding.FingerprintValue(finding.CatSAST, "endpoints", RuleUndocumentedRoute, primarySpec, "sparse-spec:"+svc),
+	}
 	return f
 }

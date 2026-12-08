@@ -256,7 +256,7 @@ func (ri RouteInvariant) violations(absRoot string, idx *calleeIndex, rt Route, 
 				}
 				reasons = append(reasons, fmt.Sprintf("could not check caller, owner, or tenant identity: handler body for %q could not be resolved", handlerName))
 			} else if !hasPrincipalOrOwnershipCheck(body) {
-				if _, calleeBound := resolveOneHopCallee(idx, rt, handlerFile, body, endLine); !calleeBound {
+				if _, _, calleeBound := resolveOneHopCallee(idx, rt, handlerFile, body, endLine); !calleeBound {
 					reasons = append(reasons, "handler does not reference authenticated caller, owner, or tenant identity")
 				}
 			}

@@ -71,18 +71,22 @@ type inventory struct {
 	pkgJSON bool
 	scanned bool
 
-	pkgJSONs    []string             // first-party package.json files
-	jsConfigs   []string             // small JSON files that may name a package (tool configuration)
-	jsImports   map[string]string    // imported package -> first importing file (relative)
-	jsNamed     map[string]string    // package named in a string literal -> first file (relative)
-	jsScripts   map[string]bool      // words used in package.json scripts
-	jsRead      bool                 // jsImports/jsDyn computed
-	pyImports   map[string]string    // imported python top-level module -> first importing file (relative)
-	pyRead      bool                 // pyImports/pyDyn computed
-	npmLocks    map[string]*npmGraph // lock file target -> dependency graph (nil: none usable)
-	poetryLocks map[string]*pyGraph  // directory -> poetry.lock dependency graph
-	goMods      map[string]map[string]bool
-	goVuln      map[string]*goVulnResult // module dir -> offline govulncheck result
+	pkgJSONs       []string          // first-party package.json files
+	jsConfigs      []string          // small JSON files that may name a package (tool configuration)
+	jsImports      map[string]string // imported package -> first importing file (relative)
+	jsNamed        map[string]string // package named in a string literal -> first file (relative)
+	jsScripts      map[string]bool   // words used in package.json scripts
+	jsRead         bool              // jsImports/jsDyn computed
+	pyImports      map[string]string // imported python top-level module -> first importing file (relative)
+	pyRead         bool              // pyImports/pyDyn computed
+	pyLaunchFiles  []string          // Dockerfile, Procfile, pyproject.toml, compose, shell launch files
+	pyLaunched     map[string]string // normalized PyPI dist launched via CLI/script -> first file (relative)
+	pyLaunchedMods map[string]string // python top-level module launched via CLI/script -> first file (relative)
+	pyLaunchRead   bool              // pyLaunched/pyLaunchedMods computed
+	npmLocks       map[string]*npmGraph
+	poetryLocks    map[string]*pyGraph // directory -> poetry.lock dependency graph
+	goMods         map[string]map[string]bool
+	goVuln         map[string]*goVulnResult // module dir -> offline govulncheck result
 }
 
 // maxConfigBytes bounds the JSON files read for package names: tool
@@ -113,6 +117,9 @@ func (inv *inventory) scan() {
 				return filepath.SkipDir
 			}
 			return nil
+		}
+		if isPyLaunchFile(info.Name()) && info.Size() <= maxConfigBytes {
+			inv.pyLaunchFiles = append(inv.pyLaunchFiles, p)
 		}
 		switch strings.ToLower(filepath.Ext(p)) {
 		case ".go":
@@ -494,6 +501,9 @@ func (inv *inventory) resolvePython(pkg, target string) *finding.Reachability {
 	if file, _, ok := inv.pyImportedFile(pkg); ok {
 		return &finding.Reachability{State: Reachable, Reason: "package imported by first-party source", Evidence: file}
 	}
+	if file, ok := inv.pyLaunchedFile(pkg); ok {
+		return &finding.Reachability{State: Reachable, Reason: "package launched from command line or script", Evidence: file}
+	}
 	if inv.pyDyn {
 		return &finding.Reachability{State: Unknown, Reason: "dynamic import constructs present; cannot prove absence"}
 	}
@@ -503,18 +513,29 @@ func (inv *inventory) resolvePython(pkg, target string) *finding.Reachability {
 		normPkg := pyNormDist(pkg)
 		if roots := pg.roots[normPkg]; len(roots) > 0 {
 			anyAliasProne := false
+			cliRunnerRoot := ""
 			for _, root := range roots {
 				if file, knownAlias, ok := inv.pyImportedFile(root); ok {
 					if root == normPkg {
 						return &finding.Reachability{State: Reachable, Reason: "package imported by first-party source", Evidence: file}
 					}
 					return &finding.Reachability{State: Reachable, Reason: "transitive dependency of imported package " + root, Evidence: file}
+				} else if file, ok := inv.pyLaunchedFile(root); ok {
+					if root == normPkg {
+						return &finding.Reachability{State: Reachable, Reason: "package launched from command line or script", Evidence: file}
+					}
+					return &finding.Reachability{State: Reachable, Reason: "transitive dependency of launched package " + root, Evidence: file}
 				} else if isUnmappedAliasProne(root, knownAlias) {
 					anyAliasProne = true
+				} else if pyCLIRunnerDists[root] && cliRunnerRoot == "" {
+					cliRunnerRoot = root
 				}
 			}
 			if anyAliasProne {
 				return &finding.Reachability{State: Unknown, Reason: "a direct dependency pulling this package in has an alias-prone PyPI name; cannot prove absence"}
+			}
+			if cliRunnerRoot != "" {
+				return &finding.Reachability{State: Unknown, Reason: "a direct dependency pulling this package in is started from the command line (" + cliRunnerRoot + "); cannot prove absence"}
 			}
 			if !(len(roots) == 1 && roots[0] == normPkg) {
 				return &finding.Reachability{State: Unreachable, Reason: "transitive dependency; no package that depends on it is imported (" + summarize(roots, 3) + ")"}
@@ -526,6 +547,9 @@ func (inv *inventory) resolvePython(pkg, target string) *finding.Reachability {
 	// ruled out by a missing import.
 	if !inv.pyDeclaredDirect(pkg, target) {
 		return &finding.Reachability{State: Unknown, Reason: "not imported, and not declared as a direct dependency; cannot rule out use through another package"}
+	}
+	if pyCLIRunnerDists[pyNormDist(pkg)] {
+		return &finding.Reachability{State: Unknown, Reason: "package is started from the command line rather than imported; cannot prove absence"}
 	}
 	// Soundness guard: if an unmapped PyPI package uses a naming convention
 	// whose import name often differs from its distribution name (py*, python-*,

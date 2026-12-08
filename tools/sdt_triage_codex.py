@@ -502,15 +502,23 @@ def collect_reviews(group, src_root, model, max_per_rule, memory, report, eviden
             continue
         considered += 1
         location = (sdt_to_docx.external_id(group.rule), occurrence.path, occurrence.line)
-        code += evidence_context(src_root, evidence.get(location, []), hidden)
-        code += route_and_callee_context(src_root, occurrence, code, routes_by_file,
-                                         credential=is_cred, withheld=hidden)
+        base_code = code + evidence_context(src_root, evidence.get(location, []), hidden)
+        legacy_key = memory_key(model, group.rule, occurrence.path, base_code)
+        code = base_code + route_and_callee_context(src_root, occurrence, base_code, routes_by_file,
+                                                    credential=is_cred, withheld=hidden)
         key = memory_key(model, group.rule, occurrence.path, code)
         withheld[key] = hidden
-        if isinstance(memory.get(key), dict):
+        entry = memory.get(key)
+        migrated_from = None
+        if not isinstance(entry, dict) and legacy_key != key and isinstance(memory.get(legacy_key), dict):
+            entry = memory[legacy_key]
+            migrated_from = legacy_key
+        if isinstance(entry, dict):
             report["remembered"] += 1
-            remembered = sanitise_review(memory[key], occurrence.path, hidden)
+            remembered = sanitise_review(entry, occurrence.path, hidden)
             memory[key] = remembered
+            if migrated_from:
+                memory.pop(migrated_from, None)
             result = {**remembered, "rule": group.rule, "path": occurrence.path,
                       "line": occurrence.line, "remembered": True}
             report["results"].append(result)
@@ -569,15 +577,16 @@ class _Run:
 
 
 def review_group(group, run: _Run, src_root, codex, model, call, per_call_timeout, max_per_rule, memory,
-                 evidence, confirm, routes_by_file: dict[str, list[dict]] | None = None) -> tuple[dict, dict, set]:
+                 evidence, confirm, routes_by_file: dict[str, list[dict]] | None = None) -> tuple[dict, dict, list[str], set]:
     """Review one rule. Returns its part of the report, the memory entries it added or
-    changed, and the values it withheld. ``memory`` is only read: rules run side by side."""
+    changed, any legacy keys migrated away, and the values it withheld. ``memory`` is only
+    read: rules run side by side."""
     part = {"calls": 0, "failed_calls": 0, "remembered": 0, "results": []}
     if run.stopped:
-        return part, {}, set()
+        return part, {}, [], set()
     if run.remaining() < 10:
         run.stop("time budget spent")
-        return part, {}, set()
+        return part, {}, [], set()
     local = dict(memory)
     items, keys, shown, withheld = collect_reviews(group, src_root, model, max_per_rule, local, part,
                                                    evidence, routes_by_file)
@@ -605,7 +614,8 @@ def review_group(group, run: _Run, src_root, codex, model, call, per_call_timeou
         second_opinions(group, shown, local, part, codex, model, call,
                         min(per_call_timeout, run.remaining()), clock=run.clock, withheld=withheld)
     changed = {key: value for key, value in local.items() if memory.get(key) is not value}
-    return part, changed, hidden
+    removed = [key for key in memory if key not in local]
+    return part, changed, removed, hidden
 
 
 DEFAULT_MAX_PER_ENDPOINT_RULE = 30
@@ -661,10 +671,12 @@ def triage(groups: list[sdt_to_docx.Group], src_root: Path | None, codex: str, m
     else:
         parts = [one(group) for group in selected]
     all_hidden: set = set()
-    for part, changed, hidden in parts:
+    for part, changed, removed, hidden in parts:
         for name in ("calls", "failed_calls", "remembered"):
             report[name] += part[name]
         report["results"].extend(part["results"])
+        for old_key in removed:
+            memory.pop(old_key, None)
         memory.update(changed)
         all_hidden |= hidden
     report["stopped"] = run.stopped

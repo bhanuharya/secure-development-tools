@@ -180,3 +180,117 @@ def test_triage_includes_route_and_1hop_callee_context_and_invalidates_memory(tm
         call=fake_codex, memory=memory, endpoints_by_file=routes,
     )
     assert res3["calls"] == 1 and "protection=public" in prompts[-1]
+
+
+def test_dev_dependency_with_unreachable_gets_one_lowering_step_leaving_room_for_internal():
+    ctx_unknown = sdt_priority.Context()
+    ctx_internal = sdt_priority.Context("internal")
+
+    dev_no = sdt_priority.dependency("High", "No", "package-lock.json", ctx=ctx_unknown, dev=True)
+    assert len(dev_no.steps) == 1
+    assert dev_no.level == "P3"
+    assert "not imported by the code" in dev_no.why
+    assert "development or test dependency" not in dev_no.why
+
+    # Because only one lowering step was consumed by unreachable, the internal-service step still applies.
+    dev_no_internal = sdt_priority.dependency("High", "No", "package-lock.json", ctx=ctx_internal, dev=True)
+    assert len(dev_no_internal.steps) == 2
+    assert dev_no_internal.level == "P4"
+    assert "not imported by the code" in dev_no_internal.why
+    assert "internal service" in dev_no_internal.why
+    assert "development or test dependency" not in dev_no_internal.why
+
+
+def test_triage_reuses_old_format_memory_entry_and_migrates_to_new_key(tmp_path):
+    src = tmp_path / "src"
+    (src / "api").mkdir(parents=True)
+    (src / "api" / "orders.py").write_text(
+        "from helpers import sanitize_order_id\n\n"
+        "def get_order(raw_id):\n"
+        "    safe_id = sanitize_order_id(raw_id)\n"
+        "    return db.execute(f'SELECT * FROM orders WHERE id = {safe_id}')\n"
+    )
+    (src / "api" / "helpers.py").write_text(
+        "def sanitize_order_id(val):\n"
+        "    return str(int(val))\n"
+    )
+    ep_file = tmp_path / "endpoints.json"
+    ep_file.write_text(json.dumps({
+        "routes": [{
+            "method": "GET",
+            "path": "/api/orders/{id}",
+            "protection": "authenticated",
+            "handler": "get_order",
+            "file": "api/orders.py",
+            "line": 3,
+        }]
+    }))
+    routes = sdt_code_context.load_endpoint_context(ep_file)
+    occ = sdt_to_docx.Occurrence("api/orders.py", 5, "SQL string", "Not reviewed", "")
+    group = sdt_to_docx.Group(
+        "opengrep:scp.python.sqli", "SQL injection", "Finding", "High",
+        ["SQL built from string"], ["Use parameterised queries"], [occ],
+    )
+
+    # Seed memory with the old-format key (code + evidence only, before route_and_callee_context).
+    old_code = sdt_triage_codex.context(src, occ, False, set())
+    old_key = sdt_triage_codex.memory_key("gpt-6.1-sol", group.rule, occ.path, old_code)
+    new_code = old_code + sdt_triage_codex.route_and_callee_context(src, occ, old_code, routes)
+    new_key = sdt_triage_codex.memory_key("gpt-6.1-sol", group.rule, occ.path, new_code)
+    assert new_key != old_key
+
+    saved_verdict = {
+        "verdict": "likely_false_positive",
+        "confidence": "high",
+        "reason": "Previously reviewed safe.",
+        "check": "confirm helper",
+        "suggested_fix": "validated int",
+        "impact": "",
+        "fix_steps": [],
+        "fix_example": "",
+        "verify_fix": "",
+    }
+    memory = {old_key: dict(saved_verdict)}
+    calls: list[str] = []
+
+    def fail_if_called(_bin, _model, prompt, _timeout):
+        calls.append(prompt)
+        raise AssertionError("Codex must not be called when old-format memory entry matches")
+
+    res = sdt_triage_codex.triage(
+        [group], src, "codex", "gpt-6.1-sol",
+        per_call_timeout=30, budget=120, max_rules=5, max_per_rule=5, max_failures=2,
+        call=fail_if_called, memory=memory, endpoints_by_file=routes,
+    )
+    assert calls == []
+    assert res["calls"] == 0
+    assert res["remembered"] == 1
+    assert len(res["results"]) == 1
+    assert res["results"][0]["reason"] == "Previously reviewed safe."
+    assert res["results"][0]["remembered"] is True
+    assert new_key in memory
+    assert old_key not in memory
+
+
+def test_how_priority_is_set_mentions_dev_dependency_lowering(tmp_path):
+    import zipfile
+    from xml.etree import ElementTree
+
+    lines = sdt_priority.rules_text(sdt_priority.Context())
+    dep_line = next(line for line in lines if line.startswith("Dependencies:"))
+    expected = "development or test dependency that the code is not shown to import"
+    assert expected in dep_line
+
+    out = tmp_path / "report.docx"
+    report = sdt_to_docx.Report(
+        "app", "example/app", "branch main", "", "abc1234",
+        "OpenGrep + Gitleaks + Trivy", [], [], [], [],
+        sdt_to_docx.date(2026, 12, 8),
+    )
+    sdt_to_docx.write_docx(report, None, out, logo=None)
+    with zipfile.ZipFile(out) as archive:
+        root = ElementTree.fromstring(archive.read("word/document.xml"))
+    text = "".join(node.text or "" for node in root.iter("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}t"))
+    assert "How Priority Is Set" in text
+    assert expected in text[text.rindex("How Priority Is Set"):]
+

@@ -4,15 +4,26 @@
 
 - Endpoints (1-hop BOLA, query/body IDs & OpenAPI drift): BOLA analysis now follows unambiguous 1-hop
   controller-to-service delegation across files (Java/Spring interfaces and `*Impl`, Go, Express/NestJS,
-  Python, and Rust) and inspects query/body object-ID parameters (e.g. `req.query.orderId`,
-  `req.body.orderId`, `@RequestParam`, `ShouldBindJSON`, `web::Json`, excluding catalog/tracing IDs).
-  Service-layer principal checks (e.g. `SecurityContextHolder`) also satisfy `requirePrincipalCheck`
-  invariants. Repositories with a checked-in OpenAPI 3.x or Swagger 2.0 specification now check for
-  undocumented shadow routes (`scp.endpoints.undocumented-route`, OWASP API9), ignoring third-party client
-  specs that share no paths with the service.
+  Python, and Rust) and inspects query/body object-ID parameters including brokerage and account identifiers
+  (`clientId`, `client_id`, `clientCode`, `acnt_no`, `acntNo`, `account_no`, `accountNo`, `accountNumber`,
+  `cif`, `cif_no`, `cifNo`, `sid`, plus `req.query.orderId`, `req.body.orderId`, `@RequestParam`,
+  `@RequestBody` DTO getters forwarded to 1-hop services, `ShouldBindJSON`, `web::Json`). Principal checks
+  only count when they limit which object is read or changed (conditions, query or repository arguments, or
+  ownership comparisons), so audit-field writes (`createdBy`, `updatedBy`, `lastModifiedBy`) and log calls do
+  not hide BOLA or satisfy `requirePrincipalCheck` invariants. Owner-less reference-data entities (`category`,
+  `question`, `choice`, `type`, `status`, `config`, `setting`, `lookup`, `master`) are suppressed, and routes
+  under `admin`, `back-office`, `backoffice`, or `internal` prefixes protected by a role or staff gate are
+  reported at low confidence. Repositories with checked-in OpenAPI 3.x or Swagger 2.0 specs match routes
+  across all specs in the service (including subfolders and generated specs, excluding `.openapi-generator`
+  metadata and `endpoints-openapi.json`), strip server URL and `basePath` prefixes, emit a single summary
+  finding per service ("N of M routes are documented") when less than half of routes are documented, and use
+  low severity for authenticated or role-protected undocumented routes (medium for public ones).
 - Dependencies (offline lockfile graphs & Go call-graph reachability): reachability analysis now builds
   transitive dependency graphs for `yarn.lock` (v1 & Berry), `pnpm-lock.yaml` (v6 & v9), `npm-shrinkwrap.json`,
-  and `poetry.lock`, and optionally enriches Go CVEs (including indirect dependencies) to symbol-level call
+  and `poetry.lock`, treats Python packages launched from Dockerfile `CMD`/`ENTRYPOINT`, `Procfile`,
+  `pyproject.toml` scripts, compose commands, or shell entrypoints as used roots (and keeps unreferenced
+  server runners such as `uvicorn`, `gunicorn`, and `celery` and their transitive dependencies `unknown`,
+  never `unreachable`), and optionally enriches Go CVEs (including indirect dependencies) to symbol-level call
   reachability via strictly offline `govulncheck` when `SDT_GOVULNCHECK_DB` points to a local database
   (`file://` or directory; `GOPROXY=off`, `GOSUMDB=off`).
 - Endpoints (OpenAPI & coverage honesty): `sdt scan` now writes `endpoints-openapi.json` (OpenAPI 3.0.3)
@@ -22,11 +33,14 @@
   Kotlin (Ktor, Spring MVC), and PHP (Laravel, Symfony) are now reported in `Inventory.Unsupported` ("Not
   read:" in the Word report) instead of silently showing zero routes.
 - Dependencies (Trivy metadata): `trivy-fs` now passes `--list-all-pkgs` and preserves CVSS score/vector,
-  direct/indirect relationship, and development-dependency flags. Development/test dependencies are lowered
-  one priority step unless static reachability proves shipped code imports them.
+  direct/indirect relationship, and development-dependency flags. Development or test dependencies are lowered
+  one priority step when reachability is unknown (not when imported by shipped code, and not on top of the
+  unreachable step); the "How Priority Is Set" Dependencies text in the report is updated to match.
 - AI triage (`sdt_triage_codex.py`): Codex triage now receives resolved HTTP route protection from
   `endpoints.json` and 1-hop local helper definitions referenced by the flagged code (via `--endpoints` in
-  `reports.sh`), matching `sdt_review_diff.py`.
+  `reports.sh`), matching `sdt_review_diff.py`. When a finding misses the new memory key on the first scan
+  after upgrade, `sdt_triage_codex.py` falls back to the previous key format, reuses the saved verdict, and
+  migrates it to the new key so unchanged findings are not re-reviewed.
 - Endpoints (`requirePrincipalCheck`): when a route invariant requires a principal or owner check and the
   handler body cannot be resolved, the invariant now fails closed ("could not check caller, owner, or tenant
   identity") instead of silently passing. Builds with `requirePrincipalCheck` invariants may now fail on

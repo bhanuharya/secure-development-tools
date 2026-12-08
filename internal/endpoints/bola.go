@@ -87,7 +87,7 @@ var pathParamRe = regexp.MustCompile(`\{([A-Za-z_][A-Za-z0-9_-]*)\}`)
 var nonObjectParamRe = regexp.MustCompile(`(?i)^(version|ver|v|lang|language|locale|country|currency|region|zone|format|ext|page|slug|category|type|kind|status|tag|topic|code|state)$`)
 
 // objectParamRe identifies path parameters that name a specific object/record.
-var objectParamRe = regexp.MustCompile(`(?i)^(id|uuid|guid|pk|key|.*_?id|.*Id|.*Uuid|.*UUID|account|order|user|invoice|wallet|payment|transfer|document|doc|file|record|profile|customer|member|ticket|loan|card|project|org|tenant|subscription|session|tx|transaction)$`)
+var objectParamRe = regexp.MustCompile(`(?i)^(id|uuid|guid|pk|key|.*_?id|.*Id|.*Uuid|.*UUID|account|order|user|invoice|wallet|payment|transfer|document|doc|file|record|profile|customer|client|client_?code|acnt_?no|acnt_?number|account_?no|account_?number|cif|cif_?no|cif_?number|sid|sid_?no|member|ticket|loan|card|project|org|tenant|subscription|session|tx|transaction)$`)
 
 // directDataAccessRe matches unmistakable repository / ORM / SQL calls that
 // fetch, update, or delete a record directly from a store.
@@ -109,10 +109,11 @@ var directDataAccessRe = regexp.MustCompile(
 // ownershipQueryRe matches repository/ORM calls whose name or query explicitly
 // scopes the object lookup to the caller, owner, user, account, or tenant.
 var ownershipQueryRe = regexp.MustCompile(
-	`(?i)\b(?:find|get|delete|remove|update|exists)\w*ByIdAnd(?:User|Owner|Tenant|Account|Member|Org|Organization|Customer|Caller|Creator|Author)\w*\s*\(` +
-		`|(?i)\b(?:find|get|delete|remove|update|exists)\w*_by_id_and_(?:user|owner|tenant|account|member|org|organization|customer|caller|creator|author)\w*\s*\(` +
+	`(?i)\b(?:find|get|delete|remove|update|exists)\w*ByIdAnd(?:User|Owner|Tenant|Account|Member|Org|Organization|Customer|Client|Caller|Creator|Author)\w*\s*\(` +
+		`|(?i)\b(?:find|get|delete|remove|update|exists)\w*_by_id_and_(?:user|owner|tenant|account|member|org|organization|customer|client|caller|creator|author)\w*\s*\(` +
 		`|(?i)\b(?:find|get|delete|update)\w*(?:ForUser|ForOwner|ForTenant|OwnedBy|ByOwner|_for_user|_for_owner|_for_tenant|_owned_by)\w*\s*\(` +
-		`|(?i)\b(?:user_id|owner_id|tenant_id|account_id|org_id|created_by)\s*=\s*`,
+		`|(?i)\bWHERE\b[^;'"` + "`" + `\n]*\b(?:user_id|owner_id|tenant_id|account_id|org_id|customer_id|client_id|created_by)\s*=` +
+		`|(?i)\.(?:filter|filter_by|where)\s*\([^)]*\b(?:user_id|owner_id|tenant_id|account_id|org_id|customer_id|client_id|created_by)\s*={1,2}`,
 )
 
 // principalBindingRe detects references to the authenticated caller, principal,
@@ -169,11 +170,12 @@ func objectPathParams(path string) []string {
 }
 
 type bolaCandidate struct {
-	route      Route
-	params     []string
-	fromInput  bool
-	dataAccess string
-	endLine    int
+	route           Route
+	params          []string
+	fromInput       bool
+	dataAccess      string
+	endLine         int
+	backOfficeStaff bool
 }
 
 type boundPeer struct {
@@ -298,33 +300,50 @@ func analyzeBOLA(root string, inv *Inventory, rules *conventionRules) []*finding
 			fromInput := false
 			if len(params) == 0 {
 				params = objectInputParams(rt.Framework, body)
+				if len(params) > 0 {
+					fromInput = true
+				} else if !handlerHasBodyOrQueryInput(rt.Framework, body) {
+					continue
+				}
+			}
+			if hasPrincipalOrOwnershipCheck(body) {
+				if len(params) > 0 {
+					peers = append(peers, boundPeer{handler: rt.Handler, file: rt.File, line: rt.Line})
+				}
+				continue
+			}
+			access := findDirectDataAccess(body)
+			calleeBody := ""
+			if access == "" {
+				var calleeBound bool
+				access, calleeBody, calleeBound = resolveOneHopCallee(idx, rt, handlerFile, body, endLine)
+				if calleeBound {
+					if len(params) > 0 {
+						peers = append(peers, boundPeer{handler: rt.Handler, file: rt.File, line: rt.Line})
+					}
+					continue
+				}
+				if access == "" {
+					continue // soundness: only flag concrete direct or unambiguous 1-hop store access
+				}
+			}
+			if len(params) == 0 {
+				params = objectCalleeInputParams(rt.Framework, calleeBody)
 				if len(params) == 0 {
 					continue
 				}
 				fromInput = true
 			}
-			if hasPrincipalOrOwnershipCheck(body) {
-				peers = append(peers, boundPeer{handler: rt.Handler, file: rt.File, line: rt.Line})
+			if isReferenceDataWithoutOwner(idx, rt, params, body, calleeBody) {
 				continue
 			}
-			access := findDirectDataAccess(body)
-			if access == "" {
-				calleeAccess, calleeBound := resolveOneHopCallee(idx, rt, handlerFile, body, endLine)
-				if calleeBound {
-					peers = append(peers, boundPeer{handler: rt.Handler, file: rt.File, line: rt.Line})
-					continue
-				}
-				if calleeAccess == "" {
-					continue // soundness: only flag concrete direct or unambiguous 1-hop store access
-				}
-				access = calleeAccess
-			}
 			candidates = append(candidates, bolaCandidate{
-				route:      rt,
-				params:     params,
-				fromInput:  fromInput,
-				dataAccess: access,
-				endLine:    endLine,
+				route:           rt,
+				params:          params,
+				fromInput:       fromInput,
+				dataAccess:      access,
+				endLine:         endLine,
+				backOfficeStaff: isBackOfficeStaffRoute(rt),
 			})
 		}
 		for _, cand := range candidates {
@@ -332,14 +351,6 @@ func analyzeBOLA(root string, inv *Inventory, rules *conventionRules) []*finding
 		}
 	}
 	return out
-}
-
-func hasPrincipalOrOwnershipCheck(code string) bool {
-	if ownershipQueryRe.MatchString(code) {
-		return true
-	}
-	nonLog := stripLogCalls(code)
-	return principalBindingRe.MatchString(nonLog)
 }
 
 // stripLogCalls removes standalone logging calls and macros (including
@@ -468,8 +479,13 @@ func bolaFinding(cand bolaCandidate, peers []boundPeer) *finding.Finding {
 		}
 		peerNote = fmt.Sprintf(" Peer handler %s (%s:%d) in this service binds caller identity before accessing objects.", name, p.file, p.line)
 	}
-	msg := fmt.Sprintf("%s %s accepts %s %s and performs direct store access (%s) without referencing the authenticated caller, owner, or tenant.%s Any logged-in user who guesses or enumerates %s may read or modify another user's record (BOLA/IDOR). Scope the query to the authenticated principal or tenant ID.",
-		rt.Method, rt.shownPath(), paramKind, paramList, cand.dataAccess, peerNote, paramList)
+	backOfficeNote := ""
+	if cand.backOfficeStaff {
+		confidence = "low"
+		backOfficeNote = " Route is under an admin, back-office, or internal prefix behind a role or staff gate, where cross-customer access may be intentional."
+	}
+	msg := fmt.Sprintf("%s %s accepts %s %s and performs direct store access (%s) without referencing the authenticated caller, owner, or tenant.%s%s Any logged-in user who guesses or enumerates %s may read or modify another user's record (BOLA/IDOR). Scope the query to the authenticated principal or tenant ID.",
+		rt.Method, rt.shownPath(), paramKind, paramList, cand.dataAccess, peerNote, backOfficeNote, paramList)
 	severity := "warning"
 	if isStateChanging(rt.Method) {
 		severity = "error"
@@ -486,6 +502,9 @@ func bolaFinding(cand bolaCandidate, peers []boundPeer) *finding.Finding {
 	f.Metadata["objectParams"] = cand.params
 	if cand.fromInput {
 		f.Metadata["paramSource"] = "query/body"
+	}
+	if cand.backOfficeStaff {
+		f.Metadata["backOfficeStaff"] = true
 	}
 	f.Metadata["dataAccess"] = cand.dataAccess
 	f.Metadata["impact"] = bolaImpact(rt)

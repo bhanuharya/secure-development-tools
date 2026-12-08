@@ -251,8 +251,9 @@ def dependency(severity: str, reachable: str, manifest: str, ctx: Context = Cont
         lowers.append("not imported by the code")
     if place(manifest) == "not shipped":
         lowers.append("manifest of a test or example")
-    elif dev and reachable != "Yes":
-        # Only demote Trivy dev-marked packages when shipped code was not proven to import them.
+    elif dev and reachable not in ("Yes", "No"):
+        # Only demote Trivy dev-marked packages when reachability is unknown (not proven imported,
+        # and not already lowered by "not imported by the code").
         lowers.append("development or test dependency")
     _service(ctx, lowers)
     result = decide(start, base, [], lowers)
@@ -362,7 +363,8 @@ def rules_text(ctx: Context) -> list[str]:
         "service's exposure does not count: everyone who can read the repository has the value.",
         "Dependencies: a package starts from its worst advisory, or at P1 when one of its advisories is on the "
         "known-exploited (KEV) list and the code imports it. Lowered when no scanned source file imports it, when "
-        "the manifest belongs to a test or an example, and for an internal service. Without a known-exploited "
+        "the manifest belongs to a test or an example, when it is a development or test dependency that the code "
+        "is not shown to import, and for an internal service. Without a known-exploited "
         "advisory a package is capped at P2. Packages are grouped into upgrade actions (one per Spring Boot parent "
         "or BOM, lock file or manifest); an action takes its most urgent package's priority.",
         "Configuration checks: lowered in test, example or documentation files.",

@@ -13,7 +13,7 @@ import (
 // tracing metadata rather than a user-owned record.
 var nonObjectInputIDRe = regexp.MustCompile(
 	`(?i)^(?:` +
-		`request|trace|correlation|span|client|app|application_client|device|installation|` +
+		`request|trace|correlation|span|app|application_client|oauth_client|device|installation|` +
 		`product|item|sku|category|catalog|symbol|ticker|stock|market|exchange|instrument|asset|security|issuer|` +
 		`country|currency|region|zone|locale|language|bank|branch|plan|package|tier|` +
 		`role|permission|group|channel|provider|partner|merchant|vendor|campaign|promo|coupon|template|` +
@@ -22,9 +22,13 @@ var nonObjectInputIDRe = regexp.MustCompile(
 )
 
 // objectInputNameRe matches query/body parameter names that identify a specific
-// record (e.g. orderId, order_id, accountUUID, id) without matching English
-// words ending in "id" such as valid, paid, void, bid, or grid.
-var objectInputNameRe = regexp.MustCompile(`^(?:[a-z][a-z0-9_]*_(?:id|uuid)|[A-Za-z][A-Za-z0-9]*(?:Id|ID|Uuid|UUID)|id|ID|uuid|UUID)$`)
+// record (e.g. orderId, order_id, accountUUID, clientCode, account_no, acntNo,
+// cif, sid, id) without matching English words ending in "id" such as valid,
+// paid, void, bid, or grid.
+var objectInputNameRe = regexp.MustCompile(
+	`^(?:[a-z][a-z0-9_]*_(?:id|uuid)|[A-Za-z][A-Za-z0-9]*(?:Id|ID|Uuid|UUID)|id|ID|uuid|UUID|` +
+		`(?i:client_?code|acnt_?no|acnt_?number|account_?no|account_?number|cif|cif_?no|cif_?number|sid|sid_?no))$`,
+)
 
 // Query/body object-ID extractors across Express/NestJS, Go, Python, Java, and Rust.
 var (
@@ -38,21 +42,21 @@ var (
 	goQueryParamRe  = regexp.MustCompile(`\b(?:Query|DefaultQuery|GetQuery|QueryParam|FormValue|PostForm)\s*\(\s*["']([A-Za-z_][A-Za-z0-9_]*)["']`)
 	goURLQueryGetRe = regexp.MustCompile(`URL\.Query\(\)\.Get\s*\(\s*["']([A-Za-z_][A-Za-z0-9_]*)["']`)
 	goBindCallRe    = regexp.MustCompile(`\b(?:ShouldBind\w*|BindJSON|BindQuery|Bind\w*|BodyParser|Unmarshal|NewDecoder)\s*\(`)
-	goStructFieldRe = regexp.MustCompile(`\b(?:req|body|payload|input|cmd|dto|params|query|q)\.([A-Z][A-Za-z0-9_]*(?:ID|Id|UUID|Uuid))\b`)
+	goStructFieldRe = regexp.MustCompile(`\b(?:req|body|payload|input|cmd|dto|params|query|q)\.([A-Z][A-Za-z0-9_]*)\b`)
 
 	// Python: request.args.get("order_id"), request.json["order_id"], request.query_params.get(...), FastAPI param
 	pyReqGetRe     = regexp.MustCompile(`\b(?:request|req)\.(?:args|form|json|query_params|values)\s*(?:\.\s*get\s*\(|\[)\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]`)
 	pyGetJSONRe    = regexp.MustCompile(`get_json\s*\([^)]*\)\s*(?:\.\s*get\s*\(|\[)\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]`)
 	pyDefHeaderRe  = regexp.MustCompile(`(?s)^[ \t]*(?:async\s+)?def\s+[A-Za-z_]\w*\s*\(([^)]*)\)`)
-	pyTypedParamRe = regexp.MustCompile(`\b([a-z][a-z0-9_]*(?:_id|_uuid))\s*(?::|=)`)
-	pyBodyAttrIDRe = regexp.MustCompile(`\b(?:body|payload|req|request_body|data|cmd|dto)\.([a-z][a-z0-9_]*(?:_id|_uuid))\b`)
+	pyTypedParamRe = regexp.MustCompile(`\b([A-Za-z][A-Za-z0-9_]*)\s*(?::|=)`)
+	pyBodyAttrIDRe = regexp.MustCompile(`\b(?:body|payload|req|request_body|data|cmd|dto)\.([A-Za-z][A-Za-z0-9_]*)\b`)
 
 	// Java: @RequestParam("orderId"), @RequestParam(name="orderId"), @RequestParam Long orderId, getParameter("orderId"), @RequestBody dto.getOrderId()
 	javaReqParamQuotedRe = regexp.MustCompile(`@RequestParam\s*\(\s*(?:(?:value|name)\s*=\s*)?"([A-Za-z_][A-Za-z0-9_]*)"`)
 	javaReqParamVarRe    = regexp.MustCompile(`@RequestParam(?:\s*\([^)]*\))?\s+(?:final\s+)?[A-Za-z0-9_<>?,.\[\]]+\s+([A-Za-z_][A-Za-z0-9_]*)`)
 	javaGetParamRe       = regexp.MustCompile(`\bgetParameter\s*\(\s*"([A-Za-z_][A-Za-z0-9_]*)"\s*\)`)
 	javaReqBodyMarkerRe  = regexp.MustCompile(`@RequestBody\b`)
-	javaBodyGetterIDRe   = regexp.MustCompile(`\b[a-z][A-Za-z0-9_]*\.get([A-Z][A-Za-z0-9_]*(?:Id|ID|Uuid|UUID))\s*\(\s*\)`)
+	javaBodyGetterIDRe   = regexp.MustCompile(`\b[a-z][A-Za-z0-9_]*\.get([A-Z][A-Za-z0-9_]*)\s*\(\s*\)`)
 
 	// Rust: web::Query<...>, web::Json<...>, web::Form<...> binding variable and its field accesses
 	rustExtractorVarRe = regexp.MustCompile(`\b([a-z_][a-z0-9_]*)\s*:\s*(?:actix_web::)?web::(?:Query|Json|Form)\s*<`)
@@ -154,10 +158,73 @@ func objectInputParams(framework, body string) []string {
 		vars := rustExtractorVarRe.FindAllStringSubmatch(nonLog, -1)
 		for _, vm := range vars {
 			v := vm[1]
-			fieldRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(v) + `\.([a-z][a-z0-9_]*(?:_id|_uuid)|id|uuid)\b`)
+			fieldRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(v) + `\.([A-Za-z_][A-Za-z0-9_]*)\b`)
 			for _, fm := range fieldRe.FindAllStringSubmatch(nonLog, -1) {
 				add(fm[1])
 			}
+		}
+	}
+	return out
+}
+
+var (
+	jsBodyForwardMarkerRe   = regexp.MustCompile(`\b(?:req|request)\.(?:body|query)\b|@(?:Body|Query)\s*\(`)
+	pyBodyForwardMarkerRe   = regexp.MustCompile(`\b(?:request|req)\.(?:json|form|args|query_params|values)\b|get_json\s*\(|\b(?:body|payload|dto|req|cmd|data)\s*:`)
+	javaBodyForwardMarkerRe = regexp.MustCompile(`@(?:RequestBody|ModelAttribute|RequestParam)\b`)
+	calleeDotFieldIDRe      = regexp.MustCompile(`\b(?:req|body|payload|input|cmd|dto|params|query|q|data|request)\.([A-Za-z_][A-Za-z0-9_]*)\b`)
+)
+
+// handlerHasBodyOrQueryInput reports whether a handler receives structured
+// request body or query input that may be forwarded into a 1-hop service callee.
+func handlerHasBodyOrQueryInput(framework, body string) bool {
+	if strings.TrimSpace(body) == "" {
+		return false
+	}
+	switch langForRoute(framework, "") {
+	case "java":
+		return javaBodyForwardMarkerRe.MatchString(body)
+	case "go":
+		return goBindCallRe.MatchString(body) || goQueryParamRe.MatchString(body) || goURLQueryGetRe.MatchString(body)
+	case "js":
+		return jsBodyForwardMarkerRe.MatchString(body)
+	case "python":
+		return pyBodyForwardMarkerRe.MatchString(body)
+	case "rust":
+		return rustExtractorVarRe.MatchString(body)
+	}
+	return false
+}
+
+// objectCalleeInputParams extracts object-identifying DTO/body fields read
+// inside an unambiguous 1-hop service callee when the handler itself forwards
+// a bound request body/DTO without unpacking fields in the controller.
+func objectCalleeInputParams(framework, calleeBody string) []string {
+	if strings.TrimSpace(calleeBody) == "" {
+		return nil
+	}
+	nonLog := stripLogCalls(calleeBody)
+	var out []string
+	seen := map[string]bool{}
+	add := func(raw string) {
+		name := strings.TrimSpace(raw)
+		if !isObjectInputParam(name) || seen[name] {
+			return
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	switch langForRoute(framework, "") {
+	case "java":
+		for _, m := range javaBodyGetterIDRe.FindAllStringSubmatch(nonLog, -1) {
+			add(lowerFirst(m[1]))
+		}
+	case "go":
+		for _, m := range goStructFieldRe.FindAllStringSubmatch(nonLog, -1) {
+			add(lowerFirst(m[1]))
+		}
+	default:
+		for _, m := range calleeDotFieldIDRe.FindAllStringSubmatch(nonLog, -1) {
+			add(m[1])
 		}
 	}
 	return out
@@ -591,9 +658,9 @@ func isPrecededByDeclOrNew(content string, pos int) bool {
 //   - Otherwise, if an unambiguously resolved 1-hop callee invoked with
 //     arguments performs direct data access, returns ("<callee> -> <sink>", false).
 //   - Ambiguous (>1 match) or unresolved callees stay silent.
-func resolveOneHopCallee(idx *calleeIndex, rt Route, handlerFile, handlerBody string, handlerEndLine int) (access string, calleeHasPrincipal bool) {
+func resolveOneHopCallee(idx *calleeIndex, rt Route, handlerFile, handlerBody string, handlerEndLine int) (access string, accessBody string, calleeHasPrincipal bool) {
 	if idx == nil || strings.TrimSpace(handlerBody) == "" {
-		return "", false
+		return "", "", false
 	}
 	if strings.TrimSpace(handlerFile) == "" {
 		handlerFile = rt.File
@@ -601,28 +668,30 @@ func resolveOneHopCallee(idx *calleeIndex, rt Route, handlerFile, handlerBody st
 	lang := langForRoute(rt.Framework, handlerFile)
 	calls := extractCandidateCalls(lang, handlerBody)
 	if len(calls) == 0 {
-		return "", false
+		return "", "", false
 	}
 	handlerSrc, _ := idx.readFile(handlerFile)
 	svcRoot := idx.serviceRootFor(rt)
 	svcFiles := idx.filesForService(svcRoot, lang)
 
 	firstAccess := ""
+	firstBody := ""
 	for _, call := range calls {
 		calleeBody, ok := idx.resolveUniqueCallee(lang, rt, handlerFile, handlerSrc, handlerBody, handlerEndLine, svcFiles, call)
 		if !ok || strings.TrimSpace(calleeBody) == "" {
 			continue
 		}
 		if hasPrincipalOrOwnershipCheck(calleeBody) {
-			return "", true
+			return "", "", true
 		}
 		if firstAccess == "" && call.hasArgs {
 			if sink := findDirectDataAccess(calleeBody); sink != "" {
 				firstAccess = call.label + " -> " + sink
+				firstBody = calleeBody
 			}
 		}
 	}
-	return firstAccess, false
+	return firstAccess, firstBody, false
 }
 
 type calleeDef struct {

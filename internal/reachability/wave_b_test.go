@@ -226,3 +226,166 @@ EOF
 		t.Errorf("direct import fallback = %+v, want reachable", fallbackDirect.Reachability)
 	}
 }
+
+func TestPoetryLockDockerfileUvicornKeepsH11OutOfUnreachable(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteReachFile(t, filepath.Join(dir, "app.py"), `from fastapi import FastAPI
+app = FastAPI()
+`)
+	mustWriteReachFile(t, filepath.Join(dir, "Dockerfile"), `FROM python:3.12-slim
+WORKDIR /app
+COPY . .
+CMD ["poetry", "run", "uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
+`)
+	mustWriteReachFile(t, filepath.Join(dir, "pyproject.toml"), `[tool.poetry.dependencies]
+python = "^3.12"
+fastapi = "^0.115.0"
+uvicorn = "^0.30.0"
+click = "^8.1.0"
+`)
+	mustWriteReachFile(t, filepath.Join(dir, "poetry.lock"), `[[package]]
+name = "fastapi"
+version = "0.115.0"
+
+[[package]]
+name = "uvicorn"
+version = "0.30.6"
+
+[package.dependencies]
+h11 = ">=0.8"
+
+[[package]]
+name = "h11"
+version = "0.14.0"
+
+[[package]]
+name = "click"
+version = "8.1.7"
+
+[package.dependencies]
+colorama = ">=0.4"
+
+[[package]]
+name = "colorama"
+version = "0.4.6"
+`)
+
+	uvicorn := depFindingWithRule("CVE-2026-20", "uvicorn", "poetry.lock")
+	h11 := depFindingWithRule("CVE-2026-21", "h11", "poetry.lock")
+	colorama := depFindingWithRule("CVE-2026-22", "colorama", "poetry.lock")
+	Annotate(dir, []*finding.Finding{uvicorn, h11, colorama})
+
+	if uvicorn.Reachability.State != Reachable || uvicorn.Reachability.Evidence != "Dockerfile" {
+		t.Errorf("uvicorn = %+v, want reachable via Dockerfile", uvicorn.Reachability)
+	}
+	if h11.Reachability.State != Reachable || h11.Reachability.Evidence != "Dockerfile" {
+		t.Errorf("h11 = %+v, want reachable via Dockerfile (must never be unreachable)", h11.Reachability)
+	}
+	if colorama.Reachability.State != Unreachable {
+		t.Errorf("colorama = %+v, want unreachable (unused click)", colorama.Reachability)
+	}
+}
+
+func TestPoetryLockProcfileScriptsAndRunnerFallback(t *testing.T) {
+	// 1. Procfile running gunicorn with uvicorn worker class and celery worker,
+	//    plus pyproject [tool.poetry.scripts] launching a custom CLI package.
+	dir := t.TempDir()
+	mustWriteReachFile(t, filepath.Join(dir, "app.py"), "app = object()\n")
+	mustWriteReachFile(t, filepath.Join(dir, "Procfile"), `web: gunicorn -k uvicorn.workers.UvicornWorker app:app
+worker: celery -A tasks worker --loglevel=info
+`)
+	mustWriteReachFile(t, filepath.Join(dir, "pyproject.toml"), `[tool.poetry.dependencies]
+python = "^3.12"
+gunicorn = "^22.0.0"
+uvicorn = "^0.30.0"
+celery = "^5.4.0"
+custom-runner = "^1.0.0"
+
+[tool.poetry.scripts]
+run-job = "custom_runner.cli:main"
+`)
+	mustWriteReachFile(t, filepath.Join(dir, "poetry.lock"), `[[package]]
+name = "gunicorn"
+version = "22.0.0"
+
+[[package]]
+name = "uvicorn"
+version = "0.30.6"
+
+[package.dependencies]
+h11 = ">=0.8"
+
+[[package]]
+name = "h11"
+version = "0.14.0"
+
+[[package]]
+name = "celery"
+version = "5.4.0"
+
+[package.dependencies]
+kombu = ">=5.3"
+
+[[package]]
+name = "kombu"
+version = "5.3.7"
+
+[[package]]
+name = "custom-runner"
+version = "1.0.0"
+
+[package.dependencies]
+runner-helper = ">=1.0"
+
+[[package]]
+name = "runner-helper"
+version = "1.0.0"
+`)
+	h11 := depFindingWithRule("CVE-2026-30", "h11", "poetry.lock")
+	kombu := depFindingWithRule("CVE-2026-31", "kombu", "poetry.lock")
+	helper := depFindingWithRule("CVE-2026-32", "runner-helper", "poetry.lock")
+	Annotate(dir, []*finding.Finding{h11, kombu, helper})
+
+	if h11.Reachability.State != Reachable {
+		t.Errorf("h11 via Procfile gunicorn -k uvicorn = %+v, want reachable", h11.Reachability)
+	}
+	if kombu.Reachability.State != Reachable {
+		t.Errorf("kombu via Procfile celery = %+v, want reachable", kombu.Reachability)
+	}
+	if helper.Reachability.State != Reachable {
+		t.Errorf("runner-helper via pyproject script = %+v, want reachable", helper.Reachability)
+	}
+
+	// 2. No Dockerfile/Procfile in repo (deployment command lives elsewhere):
+	//    known server runner uvicorn must keep h11 as unknown, never unreachable.
+	noLaunchDir := t.TempDir()
+	mustWriteReachFile(t, filepath.Join(noLaunchDir, "app.py"), "app = object()\n")
+	mustWriteReachFile(t, filepath.Join(noLaunchDir, "pyproject.toml"), `[project]
+name = "api"
+dependencies = ["uvicorn>=0.30.0"]
+`)
+	mustWriteReachFile(t, filepath.Join(noLaunchDir, "poetry.lock"), `[[package]]
+name = "uvicorn"
+version = "0.30.6"
+
+[package.dependencies]
+h11 = ">=0.8"
+
+[[package]]
+name = "h11"
+version = "0.14.0"
+`)
+	h11Fallback := depFindingWithRule("CVE-2026-33", "h11", "poetry.lock")
+	uvFallback := depFindingWithRule("CVE-2026-34", "uvicorn", "poetry.lock")
+	Annotate(noLaunchDir, []*finding.Finding{h11Fallback, uvFallback})
+
+	if h11Fallback.Reachability.State == Unreachable {
+		t.Errorf("h11 without local Dockerfile must not be unreachable, got %+v", h11Fallback.Reachability)
+	}
+	if h11Fallback.Reachability.State != Unknown {
+		t.Errorf("h11 fallback = %+v, want unknown", h11Fallback.Reachability)
+	}
+	if uvFallback.Reachability.State != Unknown {
+		t.Errorf("uvicorn fallback = %+v, want unknown", uvFallback.Reachability)
+	}
+}
