@@ -694,8 +694,10 @@ func writeArtifacts(cmd *cobra.Command, cfg *config.ScanConfiguration, p *plan.P
 		}
 	}
 	if !wroteEndpoints {
-		if err := os.Remove(filepath.Join(outDir, "endpoints.json")); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("remove stale endpoints.json: %w", err)
+		for _, staleName := range []string{"endpoints.json", "endpoints-openapi.json"} {
+			if err := os.Remove(filepath.Join(outDir, staleName)); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("remove stale %s: %w", staleName, err)
+			}
 		}
 	}
 	var recs []report.ArtifactRec

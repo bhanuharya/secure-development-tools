@@ -162,6 +162,10 @@ func EvaluateInvariants(root string, inv *Inventory, doc *InvariantsDoc) []*find
 		}
 	}
 	clean := sanitizeInventory(inv)
+	var idx *calleeIndex
+	if absRoot != "" {
+		idx = newCalleeIndex(absRoot)
+	}
 	var out []*finding.Finding
 
 	for _, ri := range doc.RouteInvariants {
@@ -176,7 +180,7 @@ func EvaluateInvariants(root string, inv *Inventory, doc *InvariantsDoc) []*find
 			if !ri.matchesRoute(eff) {
 				continue
 			}
-			reasons := ri.violations(absRoot, eff, evRegexes)
+			reasons := ri.violations(absRoot, idx, eff, evRegexes)
 			if len(reasons) == 0 {
 				continue
 			}
@@ -202,7 +206,7 @@ func (ri RouteInvariant) matchesRoute(rt Route) bool {
 	return false
 }
 
-func (ri RouteInvariant) violations(absRoot string, rt Route, evRegexes []*regexp.Regexp) []string {
+func (ri RouteInvariant) violations(absRoot string, idx *calleeIndex, rt Route, evRegexes []*regexp.Regexp) []string {
 	var reasons []string
 
 	if len(ri.ForbidMethods) > 0 && methodInList(rt.Method, ri.ForbidMethods) {
@@ -245,14 +249,16 @@ func (ri RouteInvariant) violations(absRoot string, rt Route, evRegexes []*regex
 		if len(objectPathParams(rt.Path)) > 0 {
 			if absRoot == "" {
 				reasons = append(reasons, "could not check caller, owner, or tenant identity: source root unavailable")
-			} else if body, _, ok := extractHandlerBody(absRoot, rt); !ok || strings.TrimSpace(body) == "" {
+			} else if body, handlerFile, endLine, ok := extractHandlerBodyWithIndex(idx, absRoot, rt); !ok || strings.TrimSpace(body) == "" {
 				handlerName := strings.TrimSpace(rt.Handler)
 				if handlerName == "" {
 					handlerName = rt.File
 				}
 				reasons = append(reasons, fmt.Sprintf("could not check caller, owner, or tenant identity: handler body for %q could not be resolved", handlerName))
 			} else if !hasPrincipalOrOwnershipCheck(body) {
-				reasons = append(reasons, "handler does not reference authenticated caller, owner, or tenant identity")
+				if _, _, calleeBound := resolveOneHopCallee(idx, rt, handlerFile, body, endLine); !calleeBound {
+					reasons = append(reasons, "handler does not reference authenticated caller, owner, or tenant identity")
+				}
 			}
 		}
 	}

@@ -100,9 +100,11 @@ if [ -f "$OUT/sonar-project-key" ] && [ -n "${SONAR_TOKEN:-}" ]; then
   # The scan's findings carry each finding's evidence (e.g. the security rule that makes a route public).
   FINDINGS_ARG=()
   [ -s "$OUT/sdt/findings.json" ] && FINDINGS_ARG=(--findings "$OUT/sdt/findings.json")
+  TRIAGE_EP_ARGS=()
+  [ -s "$OUT/sdt/endpoints.json" ] && TRIAGE_EP_ARGS=(--endpoints "$OUT/sdt/endpoints.json")
   timeout "$(( ${SDT_CODEX_BUDGET:-600} + 120 ))" python3 "$SDT_HOME/tools/sdt_triage_codex.py" \
     --sonar-url "$SONAR_HOST_URL" --project-key "$(cat "$OUT/sonar-project-key")" "${SCOPE[@]}" \
-    --src-root "$SRC" --out "$OUT/triage.json" --budget "${SDT_CODEX_BUDGET:-600}" "${FINDINGS_ARG[@]}" \
+    --src-root "$SRC" --out "$OUT/triage.json" --budget "${SDT_CODEX_BUDGET:-600}" "${FINDINGS_ARG[@]}" "${TRIAGE_EP_ARGS[@]}" \
     || log "AI review skipped (error or timeout); normal report"
   timing ai-review
   [ -s "$OUT/triage.json" ] && TRIAGE=(--triage "$OUT/triage.json")

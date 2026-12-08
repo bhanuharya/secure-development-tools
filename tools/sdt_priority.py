@@ -234,10 +234,11 @@ def secret(kind: str, paths: list[str] | str, client_key: bool = False, ctx: Con
 
 
 def dependency(severity: str, reachable: str, manifest: str, ctx: Context = Context(),
-               known_exploited: bool = False, kev_ids: tuple[str, ...] = ()) -> Priority:
+               known_exploited: bool = False, kev_ids: tuple[str, ...] = (),
+               dev: bool = False) -> Priority:
     """A vulnerable package: known-exploited starts at P1 (when imported), else worst advisory
-    severity; then reachability, manifest and service context apply; without a known-exploited
-    advisory, a P1 result is capped at P2."""
+    severity; then reachability, manifest, dev-only scope and service context apply; without a
+    known-exploited advisory, a P1 result is capped at P2."""
     is_kev = bool(known_exploited) and reachable != "No"
     if is_kev:
         ids = ", ".join(kev_ids[:3]) + (f" (+{len(kev_ids) - 3})" if len(kev_ids) > 3 else "")
@@ -250,6 +251,10 @@ def dependency(severity: str, reachable: str, manifest: str, ctx: Context = Cont
         lowers.append("not imported by the code")
     if place(manifest) == "not shipped":
         lowers.append("manifest of a test or example")
+    elif dev and reachable not in ("Yes", "No"):
+        # Only demote Trivy dev-marked packages when reachability is unknown (not proven imported,
+        # and not already lowered by "not imported by the code").
+        lowers.append("development or test dependency")
     _service(ctx, lowers)
     result = decide(start, base, [], lowers)
     if not is_kev and result.level == "P1":
@@ -358,7 +363,8 @@ def rules_text(ctx: Context) -> list[str]:
         "service's exposure does not count: everyone who can read the repository has the value.",
         "Dependencies: a package starts from its worst advisory, or at P1 when one of its advisories is on the "
         "known-exploited (KEV) list and the code imports it. Lowered when no scanned source file imports it, when "
-        "the manifest belongs to a test or an example, and for an internal service. Without a known-exploited "
+        "the manifest belongs to a test or an example, when it is a development or test dependency that the code "
+        "is not shown to import, and for an internal service. Without a known-exploited "
         "advisory a package is capped at P2. Packages are grouped into upgrade actions (one per Spring Boot parent "
         "or BOM, lock file or manifest); an action takes its most urgent package's priority.",
         "Configuration checks: lowered in test, example or documentation files.",

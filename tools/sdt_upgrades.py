@@ -340,6 +340,7 @@ def _action_priority(packages: list, kev_set: set[str],
         r.priority = sdt_priority.dependency(
             r.severity, r.reachable, r.manifest, ctx,
             known_exploited=bool(hits), kev_ids=hits,
+            dev=bool(getattr(r, "dev", False)),
         )
 
     all_kev = tuple(sorted({

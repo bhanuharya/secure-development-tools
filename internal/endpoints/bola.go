@@ -36,8 +36,9 @@ func AnalyzeWithRoot(root string, inv *Inventory, cfg config.EndpointsCfg) ([]*f
 	cleanInv := sanitizeInventory(inv)
 	bolaFindings := analyzeBOLA(root, cleanInv, rules)
 	webhookFindings := analyzeWebhooks(root, cleanInv)
+	driftFindings := analyzeOpenAPIDrift(root, cleanInv)
 	invFindings := EvaluateInvariants(root, inv, invDoc)
-	if len(bolaFindings) == 0 && len(webhookFindings) == 0 && len(invFindings) == 0 {
+	if len(bolaFindings) == 0 && len(webhookFindings) == 0 && len(driftFindings) == 0 && len(invFindings) == 0 {
 		return base, nil
 	}
 	// Avoid duplicating a route that already received a higher-severity route finding.
@@ -55,7 +56,11 @@ func AnalyzeWithRoot(root string, inv *Inventory, cfg config.EndpointsCfg) ([]*f
 		covered[fmt.Sprintf("%s|%s|%d", ep, path, line)] = true
 	}
 	merged := append([]*finding.Finding{}, base...)
-	for _, f := range append(bolaFindings, webhookFindings...) {
+	extra := make([]*finding.Finding, 0, len(bolaFindings)+len(webhookFindings)+len(driftFindings))
+	extra = append(extra, bolaFindings...)
+	extra = append(extra, webhookFindings...)
+	extra = append(extra, driftFindings...)
+	for _, f := range extra {
 		ep, _ := f.Metadata["endpoint"].(string)
 		key := fmt.Sprintf("%s|%s|%d", ep, f.Location.Path, *f.Location.StartLine)
 		if covered[key] {
@@ -82,7 +87,7 @@ var pathParamRe = regexp.MustCompile(`\{([A-Za-z_][A-Za-z0-9_-]*)\}`)
 var nonObjectParamRe = regexp.MustCompile(`(?i)^(version|ver|v|lang|language|locale|country|currency|region|zone|format|ext|page|slug|category|type|kind|status|tag|topic|code|state)$`)
 
 // objectParamRe identifies path parameters that name a specific object/record.
-var objectParamRe = regexp.MustCompile(`(?i)^(id|uuid|guid|pk|key|.*_?id|.*Id|.*Uuid|.*UUID|account|order|user|invoice|wallet|payment|transfer|document|doc|file|record|profile|customer|member|ticket|loan|card|project|org|tenant|subscription|session|tx|transaction)$`)
+var objectParamRe = regexp.MustCompile(`(?i)^(id|uuid|guid|pk|key|.*_?id|.*Id|.*Uuid|.*UUID|account|order|user|invoice|wallet|payment|transfer|document|doc|file|record|profile|customer|client|client_?code|acnt_?no|acnt_?number|account_?no|account_?number|cif|cif_?no|cif_?number|sid|sid_?no|member|ticket|loan|card|project|org|tenant|subscription|session|tx|transaction)$`)
 
 // directDataAccessRe matches unmistakable repository / ORM / SQL calls that
 // fetch, update, or delete a record directly from a store.
@@ -104,10 +109,11 @@ var directDataAccessRe = regexp.MustCompile(
 // ownershipQueryRe matches repository/ORM calls whose name or query explicitly
 // scopes the object lookup to the caller, owner, user, account, or tenant.
 var ownershipQueryRe = regexp.MustCompile(
-	`(?i)\b(?:find|get|delete|remove|update|exists)\w*ByIdAnd(?:User|Owner|Tenant|Account|Member|Org|Organization|Customer|Caller|Creator|Author)\w*\s*\(` +
-		`|(?i)\b(?:find|get|delete|remove|update|exists)\w*_by_id_and_(?:user|owner|tenant|account|member|org|organization|customer|caller|creator|author)\w*\s*\(` +
+	`(?i)\b(?:find|get|delete|remove|update|exists)\w*ByIdAnd(?:User|Owner|Tenant|Account|Member|Org|Organization|Customer|Client|Caller|Creator|Author)\w*\s*\(` +
+		`|(?i)\b(?:find|get|delete|remove|update|exists)\w*_by_id_and_(?:user|owner|tenant|account|member|org|organization|customer|client|caller|creator|author)\w*\s*\(` +
 		`|(?i)\b(?:find|get|delete|update)\w*(?:ForUser|ForOwner|ForTenant|OwnedBy|ByOwner|_for_user|_for_owner|_for_tenant|_owned_by)\w*\s*\(` +
-		`|(?i)\b(?:user_id|owner_id|tenant_id|account_id|org_id|created_by)\s*=\s*`,
+		`|(?i)\bWHERE\b[^;'"` + "`" + `\n]*\b(?:user_id|owner_id|tenant_id|account_id|org_id|customer_id|client_id|created_by)\s*=` +
+		`|(?i)\.(?:filter|filter_by|where)\s*\([^)]*\b(?:user_id|owner_id|tenant_id|account_id|org_id|customer_id|client_id|created_by)\s*={1,2}`,
 )
 
 // principalBindingRe detects references to the authenticated caller, principal,
@@ -164,10 +170,12 @@ func objectPathParams(path string) []string {
 }
 
 type bolaCandidate struct {
-	route      Route
-	params     []string
-	dataAccess string
-	endLine    int
+	route           Route
+	params          []string
+	fromInput       bool
+	dataAccess      string
+	endLine         int
+	backOfficeStaff bool
 }
 
 type boundPeer struct {
@@ -269,6 +277,7 @@ func analyzeBOLA(root string, inv *Inventory, rules *conventionRules) []*finding
 	}
 	sort.Strings(services)
 
+	idx := newCalleeIndex(absRoot)
 	var out []*finding.Finding
 	for _, svc := range services {
 		var candidates []bolaCandidate
@@ -283,37 +292,65 @@ func analyzeBOLA(root string, inv *Inventory, rules *conventionRules) []*finding
 			if rules.isPublicPath(rt.Path) {
 				continue
 			}
-			params := objectPathParams(rt.Path)
-			if len(params) == 0 {
-				continue
-			}
-			body, endLine, ok := extractHandlerBody(absRoot, rt)
+			body, handlerFile, endLine, ok := extractHandlerBodyWithIndex(idx, absRoot, rt)
 			if !ok || strings.TrimSpace(body) == "" {
 				continue // soundness: unreadable or unresolvable handler -> stay silent
 			}
+			params := objectPathParams(rt.Path)
+			fromInput := false
+			if len(params) == 0 {
+				params = objectInputParams(rt.Framework, body)
+				if len(params) > 0 {
+					fromInput = true
+				} else if !handlerHasBodyOrQueryInput(rt.Framework, body) {
+					continue
+				}
+			}
 			if hasPrincipalOrOwnershipCheck(body) {
-				peers = append(peers, boundPeer{handler: rt.Handler, file: rt.File, line: rt.Line})
+				if len(params) > 0 {
+					peers = append(peers, boundPeer{handler: rt.Handler, file: rt.File, line: rt.Line})
+				}
 				continue
 			}
 			access := findDirectDataAccess(body)
+			calleeBody := ""
 			if access == "" {
-				continue // soundness: only flag concrete direct store access, not opaque delegates
+				var calleeBound bool
+				access, calleeBody, calleeBound = resolveOneHopCallee(idx, rt, handlerFile, body, endLine)
+				if calleeBound {
+					if len(params) > 0 {
+						peers = append(peers, boundPeer{handler: rt.Handler, file: rt.File, line: rt.Line})
+					}
+					continue
+				}
+				if access == "" {
+					continue // soundness: only flag concrete direct or unambiguous 1-hop store access
+				}
 			}
-			candidates = append(candidates, bolaCandidate{route: rt, params: params, dataAccess: access, endLine: endLine})
+			if len(params) == 0 {
+				params = objectCalleeInputParams(rt.Framework, calleeBody)
+				if len(params) == 0 {
+					continue
+				}
+				fromInput = true
+			}
+			if isReferenceDataWithoutOwner(idx, rt, params, body, calleeBody) {
+				continue
+			}
+			candidates = append(candidates, bolaCandidate{
+				route:           rt,
+				params:          params,
+				fromInput:       fromInput,
+				dataAccess:      access,
+				endLine:         endLine,
+				backOfficeStaff: isBackOfficeStaffRoute(rt),
+			})
 		}
 		for _, cand := range candidates {
 			out = append(out, bolaFinding(cand, peers))
 		}
 	}
 	return out
-}
-
-func hasPrincipalOrOwnershipCheck(code string) bool {
-	if ownershipQueryRe.MatchString(code) {
-		return true
-	}
-	nonLog := stripLogCalls(code)
-	return principalBindingRe.MatchString(nonLog)
 }
 
 // stripLogCalls removes standalone logging calls and macros (including
@@ -425,7 +462,12 @@ func findDirectDataAccess(code string) string {
 
 func bolaFinding(cand bolaCandidate, peers []boundPeer) *finding.Finding {
 	rt := cand.route
+	paramKind := "object parameter"
 	paramList := "{" + strings.Join(cand.params, "}, {") + "}"
+	if cand.fromInput {
+		paramKind = "query/body object parameter"
+		paramList = strings.Join(cand.params, ", ")
+	}
 	peerNote := ""
 	confidence := "medium"
 	if len(peers) > 0 {
@@ -437,8 +479,13 @@ func bolaFinding(cand bolaCandidate, peers []boundPeer) *finding.Finding {
 		}
 		peerNote = fmt.Sprintf(" Peer handler %s (%s:%d) in this service binds caller identity before accessing objects.", name, p.file, p.line)
 	}
-	msg := fmt.Sprintf("%s %s accepts object parameter %s and performs direct store access (%s) without referencing the authenticated caller, owner, or tenant.%s Any logged-in user who guesses or enumerates %s may read or modify another user's record (BOLA/IDOR). Scope the query to the authenticated principal or tenant ID.",
-		rt.Method, rt.shownPath(), paramList, cand.dataAccess, peerNote, paramList)
+	backOfficeNote := ""
+	if cand.backOfficeStaff {
+		confidence = "low"
+		backOfficeNote = " Route is under an admin, back-office, or internal prefix behind a role or staff gate, where cross-customer access may be intentional."
+	}
+	msg := fmt.Sprintf("%s %s accepts %s %s and performs direct store access (%s) without referencing the authenticated caller, owner, or tenant.%s%s Any logged-in user who guesses or enumerates %s may read or modify another user's record (BOLA/IDOR). Scope the query to the authenticated principal or tenant ID.",
+		rt.Method, rt.shownPath(), paramKind, paramList, cand.dataAccess, peerNote, backOfficeNote, paramList)
 	severity := "warning"
 	if isStateChanging(rt.Method) {
 		severity = "error"
@@ -453,6 +500,12 @@ func bolaFinding(cand bolaCandidate, peers []boundPeer) *finding.Finding {
 	}
 	f.Confidence = confidence
 	f.Metadata["objectParams"] = cand.params
+	if cand.fromInput {
+		f.Metadata["paramSource"] = "query/body"
+	}
+	if cand.backOfficeStaff {
+		f.Metadata["backOfficeStaff"] = true
+	}
 	f.Metadata["dataAccess"] = cand.dataAccess
 	f.Metadata["impact"] = bolaImpact(rt)
 	return f
@@ -485,31 +538,52 @@ func readConfinedFile(absRoot, rel string) ([]byte, bool) {
 // rt.Line (0 when the named handler lives elsewhere in the file or in a sibling
 // file). Returns ("", 0, false) whenever the body cannot be located cleanly.
 func extractHandlerBody(absRoot string, rt Route) (string, int, bool) {
-	src, ok := readConfinedFile(absRoot, rt.File)
+	body, _, endLine, ok := extractHandlerBodyWithFile(absRoot, rt)
+	return body, endLine, ok
+}
+
+// extractHandlerBodyWithFile behaves like extractHandlerBody and additionally
+// returns the repo-relative slash path of the file containing the extracted body.
+func extractHandlerBodyWithFile(absRoot string, rt Route) (string, string, int, bool) {
+	return extractHandlerBodyWithIndex(nil, absRoot, rt)
+}
+
+func extractHandlerBodyWithIndex(idx *calleeIndex, absRoot string, rt Route) (string, string, int, bool) {
+	var src []byte
+	var ok bool
+	if idx != nil {
+		src, ok = idx.readFile(rt.File)
+	} else {
+		src, ok = readConfinedFile(absRoot, rt.File)
+	}
 	if !ok {
-		return "", 0, false
+		return "", "", 0, false
 	}
 	switch {
 	case strings.HasPrefix(rt.Framework, "spring"):
-		return extractBraceDeclFromLine(src, rt.Line)
+		body, endLine, ok := extractBraceDeclFromLine(src, rt.Line)
+		return body, rt.File, endLine, ok
 	case rt.Framework == "flask" || rt.Framework == "fastapi":
-		return extractPythonDefFromLine(src, rt.Line)
+		body, endLine, ok := extractPythonDefFromLine(src, rt.Line)
+		return body, rt.File, endLine, ok
 	case rt.Framework == "nestjs":
-		return extractBraceDeclFromLine(src, rt.Line)
+		body, endLine, ok := extractBraceDeclFromLine(src, rt.Line)
+		return body, rt.File, endLine, ok
 	case rt.Framework == "express":
 		if body, endLine, ok := extractInlineJSFromLine(src, rt.Line); ok {
-			return body, endLine, true
+			return body, rt.File, endLine, true
 		}
-		return extractNamedJSHandler(src, rt.Handler)
+		body, endLine, ok := extractNamedJSHandler(src, rt.Handler)
+		return body, rt.File, endLine, ok
 	case rt.Framework == "actix":
 		if body, endLine, ok := extractInlineRustFromLine(src, rt.Line); ok {
-			return body, endLine, true
+			return body, rt.File, endLine, true
 		}
 		return extractNamedRustHandler(absRoot, rt.File, src, rt.Handler)
 	default:
 		// Go frameworks: gin, echo, fiber, chi, nethttp.
 		if body, endLine, ok := extractInlineGoFromLine(src, rt.Line); ok {
-			return body, endLine, true
+			return body, rt.File, endLine, true
 		}
 		return extractNamedGoHandler(absRoot, rt.File, src, rt.Handler)
 	}
@@ -708,22 +782,22 @@ func extractNamedJSHandler(src []byte, handler string) (string, int, bool) {
 	return body, 0, ok
 }
 
-func extractNamedGoHandler(absRoot, relFile string, src []byte, handler string) (string, int, bool) {
+func extractNamedGoHandler(absRoot, relFile string, src []byte, handler string) (string, string, int, bool) {
 	name := trailingIdentifier(handler)
 	if name == "" {
-		return "", 0, false
+		return "", "", 0, false
 	}
 	re := regexp.MustCompile(`(?m)^func\s+(?:\([^)]*\)\s+)?` + regexp.QuoteMeta(name) + `\s*\(`)
 	if loc := re.FindIndex(src); loc != nil {
 		body, _, ok := extractBalancedBlock(src, loc[0], loc[0])
-		return body, 0, ok
+		return body, relFile, 0, ok
 	}
 	// Check sibling non-test .go files in the same package directory.
 	pkgDir := filepath.Dir(filepath.FromSlash(relFile))
 	absDir := filepath.Join(absRoot, pkgDir)
 	entries, err := os.ReadDir(absDir)
 	if err != nil {
-		return "", 0, false
+		return "", "", 0, false
 	}
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
@@ -739,10 +813,10 @@ func extractNamedGoHandler(absRoot, relFile string, src []byte, handler string) 
 		}
 		if loc := re.FindIndex(sibSrc); loc != nil {
 			body, _, ok := extractBalancedBlock(sibSrc, loc[0], loc[0])
-			return body, 0, ok
+			return body, siblingRel, 0, ok
 		}
 	}
-	return "", 0, false
+	return "", "", 0, false
 }
 
 // extractInlineRustFromLine extracts an actix-web attribute macro handler
@@ -776,10 +850,10 @@ func extractInlineRustFromLine(src []byte, line int) (string, int, bool) {
 // (e.g. `orders::get` or `crate::handlers::orders::get`), or src imports the
 // handler via `use ...::<name>`, only files matching that module path are
 // considered so same-name handlers in sibling modules are never confused.
-func extractNamedRustHandler(absRoot, relFile string, src []byte, handler string) (string, int, bool) {
+func extractNamedRustHandler(absRoot, relFile string, src []byte, handler string) (string, string, int, bool) {
 	name := trailingIdentifier(handler)
 	if name == "" {
-		return "", 0, false
+		return "", "", 0, false
 	}
 	modParts := rustModuleParts(handler)
 	re := regexp.MustCompile(`(?m)^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?fn\s+` + regexp.QuoteMeta(name) + `\s*(?:<[^>]*>)?\s*\(`)
@@ -788,14 +862,14 @@ func extractNamedRustHandler(absRoot, relFile string, src []byte, handler string
 	if len(modParts) == 0 {
 		if loc := re.FindIndex(src); loc != nil {
 			body, _, ok := extractRustBalancedBlock(src, loc[0], loc[0])
-			return body, 0, ok
+			return body, relFile, 0, ok
 		}
 		// Check whether src imports the handler from a specific module (`use foo::bar::name`).
 		modParts = rustUseModuleParts(src, name)
 	} else {
 		// Qualified handler may live in an inline `mod <last> { ... }` inside src.
 		if body, ok := extractRustInlineModHandler(src, modParts[len(modParts)-1], re); ok {
-			return body, 0, true
+			return body, relFile, 0, true
 		}
 	}
 
@@ -857,7 +931,7 @@ func extractNamedRustHandler(absRoot, relFile string, src []byte, handler string
 		return nil
 	})
 	if len(matches) == 1 {
-		return matches[0].body, 0, true
+		return matches[0].body, matches[0].rel, 0, true
 	}
 	if len(matches) > 1 && modSuffix != "" {
 		// Disambiguate nested modules with the same suffix by preferring the
@@ -872,12 +946,12 @@ func extractNamedRustHandler(absRoot, relFile string, src []byte, handler string
 			want = strings.TrimPrefix(want, "./")
 			for _, m := range matches {
 				if m.rel == want {
-					return m.body, 0, true
+					return m.body, m.rel, 0, true
 				}
 			}
 		}
 	}
-	return "", 0, false
+	return "", "", 0, false
 }
 
 // rustModuleParts extracts normalized module path segments from a Rust handler

@@ -220,25 +220,38 @@ Every dependency finding carries a `reachability` state, with a reason:
 A transitive dependency is never imported by name, so a missing import proves
 nothing about it. It is decided from the lock file's dependency graph:
 
-- **npm**: `package-lock.json`, any `lockfileVersion` (version 1 also needs the
-  `package.json` next to it). `yarn.lock` and `pnpm-lock.yaml` have no graph
-  `sdt` reads; packages that are not imported are `unknown` there.
-  A package also counts as used when a `package.json` script runs it (a
-  framework or build tool) or when source or configuration names it as a
-  string (a module, plugin or preset). Imports in `.vue`, `.svelte` and
-  `.astro` files are read.
+- **npm / Yarn / pnpm**: `package-lock.json` (any `lockfileVersion`, plus
+  `npm-shrinkwrap.json`), `yarn.lock` (v1 and Berry v2+), and `pnpm-lock.yaml`
+  (v6 and v9) are parsed together with the sibling `package.json` to trace
+  transitive dependencies back to first-party imports. A package also counts as
+  used when a `package.json` script runs it (a framework or build tool) or when
+  source or configuration names it as a string (a module, plugin or preset).
+  Imports in `.vue`, `.svelte` and `.astro` files are read.
 - **Go**: a direct requirement that nothing imports is `unreachable`. A module
-  marked `// indirect` in `go.mod` is `unknown`.
-- **Python**: a package that nothing imports is `unreachable` only when a
-  manifest next to the lock file declares it as a direct dependency
-  (`pyproject.toml`, `setup.cfg`, `setup.py`, `Pipfile`, `requirements.in`). A
-  package that appears only in `requirements.txt` may be transitive, so it is
+  marked `// indirect` in `go.mod` defaults to `unknown`. When `govulncheck` is
+  installed and `SDT_GOVULNCHECK_DB` points to a local vulnerability database
+  directory or `file://` URL, `sdt` also runs `govulncheck -mode=source -json`
+  strictly offline (`GOPROXY=off`, `GOSUMDB=off`; remote `http://`/`https://`
+  URLs are rejected) to upgrade Go CVEs (including indirect dependencies) to
+  symbol-level `reachable` (with call-stack evidence) or `unreachable`.
+- **Python**: `poetry.lock` (paired with `pyproject.toml`) is parsed as a
+  transitive dependency graph so indirect packages pulled in by an imported
+  direct dependency are marked `reachable`, and unused subtrees are marked
+  `unreachable`. For other Python lock files, an unimported package is
+  `unreachable` only when a manifest next to the lock file declares it as a
+  direct dependency (`pyproject.toml`, `setup.cfg`, `setup.py`, `Pipfile`,
+  `requirements.in`); a package appearing only in `requirements.txt` stays
   `unknown`. Common PyPI-to-import aliases (`PyJWT` → `jwt`, `python-jose` →
   `jose`, `pycryptodome` → `Crypto`, `python-dotenv` → `dotenv`, `PyYAML` →
   `yaml`, etc.) are mapped explicitly, and unmapped alias-prone distribution
   names (`py*`, `python-*`, `*-client`, namespace packages) fail safe to
   `unknown` rather than being marked `unreachable`.
 - Other ecosystems are `unknown`.
+
+`trivy-fs` also preserves CVSS scores/vectors, direct vs. indirect relationship,
+and Trivy's development-dependency flag (`--list-all-pkgs`). Report priority
+lowers development/test dependencies by one step only when static reachability
+does not show shipped code importing them.
 
 Expect most findings to stay `reachable`: an imported framework pulls in most
 of the tree. `unreachable` mainly identifies build and test tooling that no

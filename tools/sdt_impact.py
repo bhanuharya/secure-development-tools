@@ -80,6 +80,9 @@ RULES: dict[str, RuleEntry] = {
     "scp.endpoints.state-change-on-get-or-any": (
         "C2", "Request forgery", "medium", False,
     ),  # GET mutation breaks CSRF defences (rides on an internal user's browser); ANY bypasses method matchers
+    "scp.endpoints.undocumented-route": (
+        "C3", "Defence in depth", "medium", True,
+    ),  # shadow endpoint missing from the repo OpenAPI spec bypasses API gateway review (OWASP API9)
     "scp.endpoints.unprotected-among-protected": (
         "C1", "Authentication bypass", "medium", True,
     ),  # majority-convention heuristic can hit an intentional public route; medium so review confirms
