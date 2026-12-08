@@ -72,9 +72,9 @@ var authStrictCheckSuffixes = map[string]bool{
 }
 
 // authTrailingSuffixes may follow a head auth subject without changing its
-// meaning into an unrelated input validator (so requireUserMiddleware and
-// EnsureTokenValidity match, while checkUserAgent, validateUserInput, and
-// validateAccountNumberFormat do not).
+// meaning into an unrelated input validator or context hydrator (so
+// requireUserMiddleware and EnsureTokenValidity match, while checkUserAgent,
+// validateUserInput, validateAccountNumberFormat, and EnsureUserContext do not).
 var authTrailingSuffixes = map[string]bool{
 	"required": true, "verified": true, "valid": true, "validity": true,
 	"validator": true, "verifier": true, "check": true, "checker": true,
@@ -82,7 +82,12 @@ var authTrailingSuffixes = map[string]bool{
 	"middleware": true, "filter": true, "handler": true, "interceptor": true,
 	"decorator": true, "extractor": true, "dep": true, "dependency": true,
 	"only": true, "owner": true, "ownership": true, "control": true,
-	"policy": true, "context": true, "ctx": true,
+	"policy": true,
+}
+
+var tokenGateVerbs = map[string]bool{
+	"ensure": true, "require": true, "enforce": true,
+	"verify": true, "validate": true, "check": true,
 }
 
 var authNegationWords = map[string]bool{
@@ -225,6 +230,13 @@ func matchesDefaultGateWords(words []string) bool {
 		if i+1 < len(words) {
 			next := words[i+1]
 			if (w == "logged" || w == "signed") && next == "in" {
+				return true
+			}
+			// A gate verb immediately followed by "token" matches regardless of
+			// trailing domain qualifiers (e.g. EnsureTokenPartnerValidity,
+			// EnsureTokenBackOfficeValidity); non-auth tokens (csrf, rateLimit)
+			// are already rejected by isNonAuthGateWords.
+			if tokenGateVerbs[w] && next == "token" {
 				return true
 			}
 			if (w == "current" || w == "active") && next == "user" && allWordsIn(words[i+2:], authTrailingSuffixes) {
