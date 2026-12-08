@@ -2,6 +2,31 @@
 
 ## 2026-12-08
 
+- Endpoints (1-hop BOLA, query/body IDs & OpenAPI drift): BOLA analysis now follows unambiguous 1-hop
+  controller-to-service delegation across files (Java/Spring interfaces and `*Impl`, Go, Express/NestJS,
+  Python, and Rust) and inspects query/body object-ID parameters (e.g. `req.query.orderId`,
+  `req.body.orderId`, `@RequestParam`, `ShouldBindJSON`, `web::Json`, excluding catalog/tracing IDs).
+  Service-layer principal checks (e.g. `SecurityContextHolder`) also satisfy `requirePrincipalCheck`
+  invariants. Repositories with a checked-in OpenAPI 3.x or Swagger 2.0 specification now check for
+  undocumented shadow routes (`scp.endpoints.undocumented-route`, OWASP API9), ignoring third-party client
+  specs that share no paths with the service.
+- Dependencies (offline lockfile graphs & Go call-graph reachability): reachability analysis now builds
+  transitive dependency graphs for `yarn.lock` (v1 & Berry), `pnpm-lock.yaml` (v6 & v9), `npm-shrinkwrap.json`,
+  and `poetry.lock`, and optionally enriches Go CVEs (including indirect dependencies) to symbol-level call
+  reachability via strictly offline `govulncheck` when `SDT_GOVULNCHECK_DB` points to a local database
+  (`file://` or directory; `GOPROXY=off`, `GOSUMDB=off`).
+- Endpoints (OpenAPI & coverage honesty): `sdt scan` now writes `endpoints-openapi.json` (OpenAPI 3.0.3)
+  alongside `endpoints.json`, and Jenkins archives it for headless Burp Pro scans. Unsupported server
+  frameworks across Go (Gorilla Mux, gRPC, GraphQL, go-zero), Python (Django/DRF, Tornado, aiohttp, Sanic,
+  gRPC, GraphQL), JS/TS (Fastify, Koa, Hono, Next.js API, GraphQL), Java (JAX-RS, Micronaut, gRPC, GraphQL),
+  Kotlin (Ktor, Spring MVC), and PHP (Laravel, Symfony) are now reported in `Inventory.Unsupported` ("Not
+  read:" in the Word report) instead of silently showing zero routes.
+- Dependencies (Trivy metadata): `trivy-fs` now passes `--list-all-pkgs` and preserves CVSS score/vector,
+  direct/indirect relationship, and development-dependency flags. Development/test dependencies are lowered
+  one priority step unless static reachability proves shipped code imports them.
+- AI triage (`sdt_triage_codex.py`): Codex triage now receives resolved HTTP route protection from
+  `endpoints.json` and 1-hop local helper definitions referenced by the flagged code (via `--endpoints` in
+  `reports.sh`), matching `sdt_review_diff.py`.
 - Endpoints (`requirePrincipalCheck`): when a route invariant requires a principal or owner check and the
   handler body cannot be resolved, the invariant now fails closed ("could not check caller, owner, or tenant
   identity") instead of silently passing. Builds with `requirePrincipalCheck` invariants may now fail on

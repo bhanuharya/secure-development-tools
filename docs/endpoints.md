@@ -29,10 +29,12 @@ Exit `0` on success, also with findings; `2` on bad input; `3` when the engine
 or a rule directory fails.
 
 When the scan profile includes the `endpoints` scanner, `sdt scan` runs the same
-inventory, writes `endpoints.json` next to `findings.json`, and adds them to the run.
-The default `full` and `pr` profiles include it. In a pull request scan the inventory
-covers the whole repository, and the baseline comparison keeps only the findings the pull
-request adds, so a new public sensitive route is reported on the pull request itself.
+inventory, writes both `endpoints.json` and `endpoints-openapi.json` (OpenAPI 3.0.3
+for Burp Pro and other dynamic API scanners) next to `findings.json`, and adds them
+to the run. The default `full` and `pr` profiles include it. In a pull request scan
+the inventory covers the whole repository, and the baseline comparison keeps only the
+findings the pull request adds, so a new public sensitive route is reported on the pull
+request itself.
 
 ## Reading the inventory
 
@@ -222,14 +224,22 @@ security matchers such as `HttpMethod.POST`). Read-only noun suffixes such as
 
 **`scp.endpoints.bola-unscoped-object-access`** (warning on read, error on
 state change, CWE-639). An `authenticated` (non-`role`) route accepts an
-object-identifying path parameter (`{id}`, `{orderId}`, `{accountId}`, ...) and
-its resolved handler body (Spring, Go, Express/NestJS, Flask/FastAPI, or Rust
-`actix-web`) performs direct repository/ORM/SQL access (`findById`, `db.First`,
-`prisma.*.findUnique`, `db.query`, `sqlx::query*`, `diesel::*`, ...) without
-referencing the authenticated caller, owner, or tenant (pure logging lines do
-not count as scoping). Confidence upgrades to `high` when a peer handler in the
-same service binds caller identity. Handlers whose body cannot be resolved
-cleanly stay silent.
+object-identifying path parameter (`{id}`, `{orderId}`, `{accountId}`, ...) or
+query/body object parameter (`req.query.orderId`, `req.body.orderId`,
+`c.Query("order_id")`, `@RequestParam("invoiceId")`, `web::Json` /
+`ShouldBindJSON` ID fields, excluding catalog/tracing IDs such as `symbolId`
+or `requestId`) and its resolved handler body (Spring, Go, Express/NestJS,
+Flask/FastAPI, or Rust `actix-web`), or an unambiguously resolved 1-hop
+service/helper callee in the same service (such as `OrderController` to
+`OrderServiceImpl`), performs direct repository/ORM/SQL access (`findById`,
+`db.First`, `prisma.*.findUnique`, `db.query`, `sqlx::query*`, `diesel::*`, ...)
+without referencing the authenticated caller, owner, or tenant (pure logging
+lines do not count as scoping). If the 1-hop service layer verifies caller
+identity (e.g. `SecurityContextHolder`), the route is treated as bound (and
+satisfies `requirePrincipalCheck` invariants too). Confidence upgrades to
+`high` when a peer handler in the same service binds caller identity. Handlers
+whose body or delegated callee is ambiguous or cannot be resolved cleanly stay
+silent.
 
 **`scp.endpoints.webhook-without-signature-check`** (warning, CWE-345, CWE-347).
 A public state-changing webhook, IPN, or partner callback route (`/webhooks/*`,
@@ -237,6 +247,15 @@ A public state-changing webhook, IPN, or partner callback route (`/webhooks/*`,
 resolved handler body and middleware chain show no HMAC or cryptographic
 signature verification. Confidence upgrades to `high` when a peer webhook in the
 same service verifies signatures.
+
+**`scp.endpoints.undocumented-route`** (warning, medium confidence, CWE-1059).
+When a service commits an OpenAPI 3.x or Swagger 2.0 specification
+(`openapi.yaml`, `docs/openapi.yaml`, `swagger.json`, etc.; ignoring `sdt`'s
+own `endpoints-openapi.json` and external third-party client SDK specs that
+share zero paths with the service's routes), any implemented API operation
+whose HTTP method and normalized path are missing from the spec is reported
+(OWASP API9: shadow/undocumented endpoints). Operational health, metrics, docs,
+`OPTIONS`/`HEAD`, catch-all wildcard, and `denied` routes are skipped.
 
 **`scp.endpoints.protection-downgraded`** (error, high confidence, CWE-862).
 Emitted during `sdt scan` when the baseline holds an endpoint snapshot (recorded
@@ -325,7 +344,12 @@ and [`schemas/invariants-v1alpha1.json`](../schemas/invariants-v1alpha1.json)):
   like a gate can be taken for one.
 - **Build and test trees are skipped:** `node_modules`, `vendor`, `dist`,
   `build`, test directories, `*_test.go`, `*.spec.*` and `*.test.*`.
-- **Frameworks not covered:** Kotlin and Ktor, Django, Rails and ASP.NET. The
-  scanner needs Opengrep and the rules under `rules/endpoint-facts/`.
+- **Frameworks not covered:** Kotlin/Ktor, Spring MVC Kotlin, Django/DRF,
+  Tornado, aiohttp, Sanic, Fastify, Koa, Hono, Next.js API, JAX-RS, Micronaut,
+  Laravel, Symfony, gRPC, GraphQL, Gorilla Mux, go-zero, Rails, and ASP.NET.
+  Detected server files for those frameworks are listed in
+  `Inventory.Unsupported` ("Not read:" in the Word report) instead of silently
+  reporting zero routes. The scanner needs Opengrep and the rules under
+  `rules/endpoint-facts/`.
 - **The Word report uses the default path lists.** It reads `endpoints.json`,
   which does not record paths added in configuration.

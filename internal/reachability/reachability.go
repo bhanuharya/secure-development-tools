@@ -54,7 +54,7 @@ func Annotate(root string, findings []*finding.Finding) {
 			f.Reachability = &finding.Reachability{State: Unknown, Reason: "no package identity in finding"}
 			continue
 		}
-		f.Reachability = inv.resolve(f.Artifact.Package, f.Artifact.Target)
+		f.Reachability = inv.resolve(f.Artifact.Package, f.Artifact.Target, f.Rule.ID)
 	}
 }
 
@@ -71,14 +71,18 @@ type inventory struct {
 	pkgJSON bool
 	scanned bool
 
-	pkgJSONs  []string             // first-party package.json files
-	jsConfigs []string             // small JSON files that may name a package (tool configuration)
-	jsImports map[string]string    // imported package -> first importing file (relative)
-	jsNamed   map[string]string    // package named in a string literal -> first file (relative)
-	jsScripts map[string]bool      // words used in package.json scripts
-	jsRead    bool                 // jsImports/jsDyn computed
-	npmLocks  map[string]*npmGraph // lock file target -> dependency graph (nil: none usable)
-	goMods    map[string]map[string]bool
+	pkgJSONs    []string             // first-party package.json files
+	jsConfigs   []string             // small JSON files that may name a package (tool configuration)
+	jsImports   map[string]string    // imported package -> first importing file (relative)
+	jsNamed     map[string]string    // package named in a string literal -> first file (relative)
+	jsScripts   map[string]bool      // words used in package.json scripts
+	jsRead      bool                 // jsImports/jsDyn computed
+	pyImports   map[string]string    // imported python top-level module -> first importing file (relative)
+	pyRead      bool                 // pyImports/pyDyn computed
+	npmLocks    map[string]*npmGraph // lock file target -> dependency graph (nil: none usable)
+	poetryLocks map[string]*pyGraph  // directory -> poetry.lock dependency graph
+	goMods      map[string]map[string]bool
+	goVuln      map[string]*goVulnResult // module dir -> offline govulncheck result
 }
 
 // maxConfigBytes bounds the JSON files read for package names: tool
@@ -145,7 +149,7 @@ func ecosystemOf(target string) string {
 	switch base {
 	case "go.mod", "go.sum":
 		return "go"
-	case "package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml":
+	case "package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml":
 		return "js"
 	case "requirements.txt", "pipfile", "pipfile.lock", "poetry.lock", "setup.py", "setup.cfg", "pyproject.toml":
 		return "python"
@@ -159,11 +163,11 @@ func ecosystemOf(target string) string {
 	return ""
 }
 
-func (inv *inventory) resolve(pkg, target string) *finding.Reachability {
+func (inv *inventory) resolve(pkg, target, vulnID string) *finding.Reachability {
 	inv.scan()
 	switch ecosystemOf(target) {
 	case "go":
-		return inv.resolveGo(pkg, target)
+		return inv.resolveGo(pkg, target, vulnID)
 	case "python":
 		return inv.resolvePython(pkg, target)
 	case "js":
@@ -180,12 +184,15 @@ var (
 	goImportOne   = regexp.MustCompile(`(?m)^\s*import\s+(?:[\w.]+\s+)?"([^"]+)"`)
 )
 
-func (inv *inventory) resolveGo(pkg, target string) *finding.Reachability {
+func (inv *inventory) resolveGo(pkg, target, vulnID string) *finding.Reachability {
 	if len(inv.goFiles) == 0 {
 		if !inv.goMod {
 			return &finding.Reachability{State: Unknown, Reason: "no go sources or go.mod under root"}
 		}
 		return &finding.Reachability{State: Unknown, Reason: "go.mod present but no go sources walked"}
+	}
+	if r := inv.resolveGoWithGovulncheck(target, vulnID); r != nil {
+		return r
 	}
 	// Module path may carry a /vN suffix; match import prefix sans version.
 	bare := regexp.MustCompile(`/v\d+$`).ReplaceAllString(pkg, "")
@@ -415,12 +422,12 @@ func importNames(dist string) ([]string, bool) {
 	return names, knownAlias
 }
 
-func (inv *inventory) resolvePython(pkg, target string) *finding.Reachability {
-	if len(inv.pyFiles) == 0 {
-		return &finding.Reachability{State: Unknown, Reason: "no python sources under root"}
+func (inv *inventory) readPyImports() {
+	if inv.pyRead {
+		return
 	}
-	candidates, knownAlias := importNames(pkg)
-	dynSeen := false
+	inv.pyRead = true
+	inv.pyImports = map[string]string{}
 	for _, f := range inv.pyFiles {
 		raw, err := os.ReadFile(f)
 		if err != nil {
@@ -428,15 +435,15 @@ func (inv *inventory) resolvePython(pkg, target string) *finding.Reachability {
 		}
 		src := string(raw)
 		if pyDynamic.MatchString(src) {
-			dynSeen = true
+			inv.pyDyn = true
 		}
+		rel, _ := filepath.Rel(inv.root, f)
+		relSlash := filepath.ToSlash(rel)
 		for _, m := range pyImport.FindAllStringSubmatch(src, -1) {
 			var tops []string
 			if m[1] != "" {
-				// "from X import ...": X is the module.
 				tops = append(tops, strings.ToLower(strings.Split(strings.TrimSpace(m[1]), ".")[0]))
 			} else {
-				// "import a [, b as c]": each part's head, minus aliases.
 				for _, part := range strings.Split(m[2], ",") {
 					part = strings.TrimSpace(part)
 					if i := strings.Index(part, " as "); i >= 0 {
@@ -450,17 +457,69 @@ func (inv *inventory) resolvePython(pkg, target string) *finding.Reachability {
 				}
 			}
 			for _, top := range tops {
-				for _, cand := range candidates {
-					if top != "" && top == cand {
-						rel, _ := filepath.Rel(inv.root, f)
-						return &finding.Reachability{State: Reachable, Reason: "package imported by first-party source", Evidence: filepath.ToSlash(rel)}
+				if top != "" {
+					if _, seen := inv.pyImports[top]; !seen {
+						inv.pyImports[top] = relSlash
 					}
 				}
 			}
 		}
 	}
-	if dynSeen {
+}
+
+func (inv *inventory) pyImportedFile(dist string) (string, bool, bool) {
+	candidates, knownAlias := importNames(dist)
+	for _, cand := range candidates {
+		if file, ok := inv.pyImports[cand]; ok {
+			return file, knownAlias, true
+		}
+	}
+	return "", knownAlias, false
+}
+
+func isUnmappedAliasProne(dist string, knownAlias bool) bool {
+	if knownAlias {
+		return false
+	}
+	lowerPkg := strings.ToLower(strings.TrimSpace(dist))
+	canonPkg := pyNameSeparators.ReplaceAllString(lowerPkg, "-")
+	return pyAliasProneRe.MatchString(lowerPkg) || pyAliasProneRe.MatchString(canonPkg)
+}
+
+func (inv *inventory) resolvePython(pkg, target string) *finding.Reachability {
+	if len(inv.pyFiles) == 0 {
+		return &finding.Reachability{State: Unknown, Reason: "no python sources under root"}
+	}
+	inv.readPyImports()
+	if file, _, ok := inv.pyImportedFile(pkg); ok {
+		return &finding.Reachability{State: Reachable, Reason: "package imported by first-party source", Evidence: file}
+	}
+	if inv.pyDyn {
 		return &finding.Reachability{State: Unknown, Reason: "dynamic import constructs present; cannot prove absence"}
+	}
+	// If poetry.lock sits next to target, use its dependency graph to resolve
+	// transitive dependencies to the direct packages that pull them in.
+	if pg := inv.poetryGraph(target); pg != nil {
+		normPkg := pyNormDist(pkg)
+		if roots := pg.roots[normPkg]; len(roots) > 0 {
+			anyAliasProne := false
+			for _, root := range roots {
+				if file, knownAlias, ok := inv.pyImportedFile(root); ok {
+					if root == normPkg {
+						return &finding.Reachability{State: Reachable, Reason: "package imported by first-party source", Evidence: file}
+					}
+					return &finding.Reachability{State: Reachable, Reason: "transitive dependency of imported package " + root, Evidence: file}
+				} else if isUnmappedAliasProne(root, knownAlias) {
+					anyAliasProne = true
+				}
+			}
+			if anyAliasProne {
+				return &finding.Reachability{State: Unknown, Reason: "a direct dependency pulling this package in has an alias-prone PyPI name; cannot prove absence"}
+			}
+			if !(len(roots) == 1 && roots[0] == normPkg) {
+				return &finding.Reachability{State: Unreachable, Reason: "transitive dependency; no package that depends on it is imported (" + summarize(roots, 3) + ")"}
+			}
+		}
 	}
 	// A pinned requirements or lock file also lists transitive packages, which
 	// are never imported by name. Only a declared direct dependency can be
@@ -471,9 +530,8 @@ func (inv *inventory) resolvePython(pkg, target string) *finding.Reachability {
 	// Soundness guard: if an unmapped PyPI package uses a naming convention
 	// whose import name often differs from its distribution name (py*, python-*,
 	// *-client, namespace packages, etc.), refuse to claim unreachable.
-	lowerPkg := strings.ToLower(strings.TrimSpace(pkg))
-	canonPkg := pyNameSeparators.ReplaceAllString(lowerPkg, "-")
-	if !knownAlias && (pyAliasProneRe.MatchString(lowerPkg) || pyAliasProneRe.MatchString(canonPkg)) {
+	_, knownAlias := pyLookupAliases(pkg)
+	if isUnmappedAliasProne(pkg, knownAlias) {
 		return &finding.Reachability{State: Unknown, Reason: "PyPI distribution name may differ from its import name; cannot prove absence"}
 	}
 	return &finding.Reachability{State: Unreachable, Reason: "package not imported by any walked python source"}
@@ -679,28 +737,39 @@ func (inv *inventory) npmGraph(target string) *npmGraph {
 		inv.npmLocks = map[string]*npmGraph{}
 	}
 	inv.npmLocks[target] = nil
-	if strings.ToLower(filepath.Base(target)) != "package-lock.json" {
-		return nil
-	}
-	raw, err := os.ReadFile(filepath.Join(inv.root, filepath.FromSlash(target)))
+	base := strings.ToLower(filepath.Base(target))
+	lockPath := filepath.Join(inv.root, filepath.FromSlash(target))
+	raw, err := os.ReadFile(lockPath)
 	if err != nil {
 		return nil
 	}
-	var lock struct {
-		Packages     map[string]npmLockEntry `json:"packages"`
-		Dependencies map[string]npmV1Entry   `json:"dependencies"`
-	}
-	if json.Unmarshal(raw, &lock) != nil {
+	var g *npmGraph
+	switch base {
+	case "package-lock.json", "npm-shrinkwrap.json":
+		var lock struct {
+			Packages     map[string]npmLockEntry `json:"packages"`
+			Dependencies map[string]npmV1Entry   `json:"dependencies"`
+		}
+		if json.Unmarshal(raw, &lock) != nil {
+			return nil
+		}
+		if len(lock.Packages) == 0 {
+			// lockfileVersion 1: a nested tree, and the direct dependencies are in package.json.
+			lock.Packages = inv.npmV1Packages(target, lock.Dependencies)
+		}
+		if len(lock.Packages) == 0 {
+			return nil
+		}
+		g = buildNpmGraph(lock.Packages)
+	case "yarn.lock":
+		pkgRaw, _ := os.ReadFile(filepath.Join(filepath.Dir(lockPath), "package.json"))
+		g = parseYarnLock(raw, pkgRaw)
+	case "pnpm-lock.yaml":
+		pkgRaw, _ := os.ReadFile(filepath.Join(filepath.Dir(lockPath), "package.json"))
+		g = parsePnpmLock(raw, pkgRaw)
+	default:
 		return nil
 	}
-	if len(lock.Packages) == 0 {
-		// lockfileVersion 1: a nested tree, and the direct dependencies are in package.json.
-		lock.Packages = inv.npmV1Packages(target, lock.Dependencies)
-	}
-	if len(lock.Packages) == 0 {
-		return nil
-	}
-	g := buildNpmGraph(lock.Packages)
 	inv.npmLocks[target] = g
 	return g
 }
