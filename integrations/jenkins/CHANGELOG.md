@@ -2,6 +2,12 @@
 
 ## 2026-12-08
 
+- Report (AI Change Review / AI Code Review): the Word report now carries every item from `ai-change-review.json`
+  in an **All items** table inside the AI Change Review (or AI Code Review) section, sorted by severity, sensitive
+  data, and access control, while keeping the top-5 summary on the cover and in the Pull Request section. Skipped
+  files (`files_over_limit`), partial files (`files_partial`), failed model calls (`failed_calls`), and early stops
+  (`stopped`) are shown in the section and added to **Coverage Gaps** so incomplete reviews never read as "nothing
+  found" or "None found". All text fields are passed through secret redaction.
 - Endpoints (auth gates): added credential-scheme subjects (`basic`, `bearer`, `digest`, `apikey`) to the
   word-token gate matcher (`authSubjectWords`) alongside the two-word `api` + `key` form so middleware such as
   `VerifyBasic`, `CheckBasicAuth`, `VerifyBearer`, `ValidateApiKey`, and `RequireAPIKey` are recognised as
