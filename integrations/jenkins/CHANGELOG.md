@@ -2,6 +2,10 @@
 
 ## 2026-12-08
 
+- Endpoints (auth gates): added credential-scheme subjects (`basic`, `bearer`, `digest`, `apikey`) to the
+  word-token gate matcher (`authSubjectWords`) alongside the two-word `api` + `key` form so middleware such as
+  `VerifyBasic`, `CheckBasicAuth`, `VerifyBearer`, `ValidateApiKey`, and `RequireAPIKey` are recognised as
+  authentication gates and routes behind them are not reported as public or weaker than a previous scan.
 - Endpoints (`requirePrincipalCheck`): when a route invariant requires a principal or owner check and the
   handler body cannot be resolved, the invariant now fails closed ("could not check caller, owner, or tenant
   identity") instead of silently passing. Builds with `requirePrincipalCheck` invariants may now fail on
