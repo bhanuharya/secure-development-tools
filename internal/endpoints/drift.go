@@ -31,11 +31,13 @@ type openAPIDoc struct {
 }
 
 type parsedOpenAPISpec struct {
-	relPath   string
-	scope     string          // "." for repo root, or service directory prefix (e.g. "svc-orders")
-	basePaths []string        // normalized non-empty base paths and gateway suffixes (e.g. "/api/v1")
-	ops       map[string]bool // "METHOD /norm/path" -> true
-	pathsAny  map[string]bool // "/norm/path" -> true (any documented method)
+	relPath     string
+	scope       string          // "." for repo root, or service directory prefix (e.g. "svc-orders")
+	basePaths   []string        // normalized non-empty base paths and gateway suffixes (e.g. "/api/v1")
+	ops         map[string]bool // "METHOD /norm/path" -> true
+	pathsAny    map[string]bool // "/norm/path" -> true (any documented method)
+	strippedOps map[string]bool // "METHOD /stripped/path" -> true (after stripping standard /api/vN from spec paths)
+	strippedAny map[string]bool // "/stripped/path" -> true
 }
 
 var (
@@ -43,6 +45,7 @@ var (
 	driftParamColonRe = regexp.MustCompile(`/:([A-Za-z_][A-Za-z0-9_-]*)`)
 	serverPortVarRe   = regexp.MustCompile(`:\{[^/}]+\}`)
 	serverVarRe       = regexp.MustCompile(`\{[^/}]+\}`)
+	apiVersionSegRe   = regexp.MustCompile(`(?i)^v\d+(?:\.\d+)?$`)
 
 	// operationalOrDocsPathRe skips health probes, metrics, version/status
 	// endpoints, and interactive API documentation routes that teams routinely
@@ -110,18 +113,6 @@ func analyzeOpenAPIDrift(root string, inv *Inventory) []*finding.Finding {
 		if len(applicable) == 0 {
 			continue
 		}
-		// Soundness guard: a checked-in OpenAPI spec must overlap at least one
-		// route path in this service before flagging drift, so third-party
-		// partner client SDK specs (committed for codegen) never produce noise.
-		var boundSpecs []parsedOpenAPISpec
-		for _, sp := range applicable {
-			if specHasPathOverlap(sp, routes) {
-				boundSpecs = append(boundSpecs, sp)
-			}
-		}
-		if len(boundSpecs) == 0 {
-			continue
-		}
 
 		var checkable []Route
 		for _, rt := range routes {
@@ -132,11 +123,25 @@ func analyzeOpenAPIDrift(root string, inv *Inventory) []*finding.Finding {
 		if len(checkable) == 0 {
 			continue
 		}
+		commonPrefix := commonRoutePrefix(checkable)
+
+		// Soundness guard: a checked-in OpenAPI spec must overlap at least one
+		// route path in this service before flagging drift, so third-party
+		// partner client SDK specs (committed for codegen) never produce noise.
+		var boundSpecs []parsedOpenAPISpec
+		for _, sp := range applicable {
+			if specHasPathOverlap(sp, checkable, commonPrefix) {
+				boundSpecs = append(boundSpecs, sp)
+			}
+		}
+		if len(boundSpecs) == 0 {
+			continue
+		}
 
 		var undocumented []Route
 		documented := 0
 		for _, rt := range checkable {
-			if routeDocumentedInAny(rt, boundSpecs) {
+			if routeDocumentedInAny(rt, boundSpecs, commonPrefix) {
 				documented++
 			} else {
 				undocumented = append(undocumented, rt)
@@ -161,19 +166,90 @@ func analyzeOpenAPIDrift(root string, inv *Inventory) []*finding.Finding {
 	return out
 }
 
-func specHasPathOverlap(spec parsedOpenAPISpec, routes []Route) bool {
-	for _, rt := range routes {
-		if shouldSkipDriftRoute(rt) {
-			continue
-		}
-		if specMatchesRoutePath(spec, rt) {
+func isStandardAPIPrefixSegment(seg string) bool {
+	lower := strings.ToLower(seg)
+	return lower == "api" || lower == "rest" || apiVersionSegRe.MatchString(lower)
+}
+
+func pathHasVersionSegment(normPath string) bool {
+	for _, seg := range strings.Split(strings.Trim(normPath, "/"), "/") {
+		if apiVersionSegRe.MatchString(seg) {
 			return true
 		}
 	}
 	return false
 }
 
-func specMatchesRoutePath(spec parsedOpenAPISpec, rt Route) bool {
+func pathHasLiteralSegment(normPath string) bool {
+	for _, seg := range strings.Split(strings.Trim(normPath, "/"), "/") {
+		if seg != "" && seg != "{}" {
+			return true
+		}
+	}
+	return false
+}
+
+// stripStandardAPIPrefixes returns progressive paths obtained by stripping
+// leading API/version segments (e.g. /api/v1/items/list -> /v1/items/list,
+// /items/list) while always keeping at least one non-empty path segment.
+func stripStandardAPIPrefixes(normPath string) []string {
+	segs := strings.Split(strings.Trim(normPath, "/"), "/")
+	var out []string
+	for i := 0; i < len(segs)-1; i++ {
+		if !isStandardAPIPrefixSegment(segs[i]) {
+			break
+		}
+		cand := "/" + strings.Join(segs[i+1:], "/")
+		if pathHasLiteralSegment(cand) {
+			out = append(out, cand)
+		}
+	}
+	return out
+}
+
+// commonRoutePrefix returns the longest common leading literal path prefix
+// shared by at least two checkable routes (e.g. "/svc/api/v1") when all routes
+// sit under one servlet/gateway context prefix.
+func commonRoutePrefix(routes []Route) string {
+	if len(routes) < 2 {
+		return ""
+	}
+	firstSegs := strings.Split(strings.Trim(normalizeDriftPath(routes[0].Path), "/"), "/")
+	if len(firstSegs) < 2 {
+		return ""
+	}
+	commonLen := len(firstSegs) - 1 // leave at least one trailing segment
+	for _, rt := range routes[1:] {
+		segs := strings.Split(strings.Trim(normalizeDriftPath(rt.Path), "/"), "/")
+		limit := commonLen
+		if len(segs)-1 < limit {
+			limit = len(segs) - 1
+		}
+		j := 0
+		for j < limit && segs[j] == firstSegs[j] && segs[j] != "" && segs[j] != "{}" {
+			j++
+		}
+		commonLen = j
+		if commonLen == 0 {
+			return ""
+		}
+	}
+	if commonLen == 0 {
+		return ""
+	}
+	return "/" + strings.Join(firstSegs[:commonLen], "/")
+}
+
+func specHasPathOverlap(spec parsedOpenAPISpec, routes []Route, commonPrefix string) bool {
+	for _, rt := range routes {
+		if specMatchesRoutePath(spec, rt, commonPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func specMatchesRoutePath(spec parsedOpenAPISpec, rt Route, commonPrefix string) bool {
 	for _, norm := range routeCandidateNormPaths(rt) {
 		if spec.pathsAny[norm] {
 			return true
@@ -182,12 +258,45 @@ func specMatchesRoutePath(spec parsedOpenAPISpec, rt Route) bool {
 			if spec.pathsAny[joinBasePath(bp, norm)] {
 				return true
 			}
-			if trimmed, ok := trimBasePath(norm, bp); ok && spec.pathsAny[trimmed] {
+			if trimmed, ok := trimBasePath(norm, bp); ok && pathHasLiteralSegment(trimmed) && spec.pathsAny[trimmed] {
 				return true
 			}
 		}
+		// Match gateway-relative specs (e.g. /items/list under /v1/svc/core)
+		// against app-prefixed code routes (e.g. /api/v1/items/list).
+		for _, stripped := range strippedRouteVariants(norm, commonPrefix) {
+			if spec.pathsAny[stripped] {
+				return true
+			}
+		}
+		if !pathHasVersionSegment(norm) && pathHasLiteralSegment(norm) && spec.strippedAny[norm] {
+			return true
+		}
 	}
 	return false
+}
+
+func strippedRouteVariants(norm, commonPrefix string) []string {
+	var out []string
+	seen := map[string]bool{norm: true}
+	add := func(p string) {
+		if p != "" && p != "/" && !seen[p] && pathHasLiteralSegment(p) {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	for _, p := range stripStandardAPIPrefixes(norm) {
+		add(p)
+	}
+	if commonPrefix != "" {
+		if trimmed, ok := trimBasePath(norm, commonPrefix); ok {
+			add(trimmed)
+			for _, p := range stripStandardAPIPrefixes(trimmed) {
+				add(p)
+			}
+		}
+	}
+	return out
 }
 
 func routeCandidateNormPaths(rt Route) []string {
@@ -226,7 +335,7 @@ func shouldSkipDriftRoute(rt Route) bool {
 	return false
 }
 
-func routeDocumentedInAny(rt Route, specs []parsedOpenAPISpec) bool {
+func routeDocumentedInAny(rt Route, specs []parsedOpenAPISpec, commonPrefix string) bool {
 	norms := routeCandidateNormPaths(rt)
 	for _, spec := range specs {
 		for _, norm := range norms {
@@ -237,9 +346,21 @@ func routeDocumentedInAny(rt Route, specs []parsedOpenAPISpec) bool {
 				if prefixed := joinBasePath(bp, norm); spec.matches(rt.Method, prefixed) {
 					return true
 				}
-				if trimmed, ok := trimBasePath(norm, bp); ok && spec.matches(rt.Method, trimmed) {
+				if trimmed, ok := trimBasePath(norm, bp); ok && pathHasLiteralSegment(trimmed) && spec.matches(rt.Method, trimmed) {
 					return true
 				}
+			}
+			// Match gateway-relative spec paths against app-prefixed code routes
+			// (e.g. spec /items/list under /v1/svc/core vs code /api/v1/items/list).
+			for _, stripped := range strippedRouteVariants(norm, commonPrefix) {
+				if spec.matches(rt.Method, stripped) {
+					return true
+				}
+			}
+			// Reverse direction: unversioned code path matching a /api/vN spec path,
+			// only when the code path carries no conflicting version segment.
+			if !pathHasVersionSegment(norm) && pathHasLiteralSegment(norm) && spec.matchesStripped(rt.Method, norm) {
+				return true
 			}
 		}
 	}
@@ -251,6 +372,13 @@ func (s parsedOpenAPISpec) matches(method, normPath string) bool {
 		return s.pathsAny[normPath]
 	}
 	return s.ops[method+" "+normPath]
+}
+
+func (s parsedOpenAPISpec) matchesStripped(method, normPath string) bool {
+	if method == "ANY" {
+		return s.strippedAny[normPath]
+	}
+	return s.strippedOps[method+" "+normPath]
 }
 
 // specsForService returns every OpenAPI/Swagger spec applicable to svc,
@@ -422,11 +550,14 @@ func parseOpenAPISpec(relSlash string, raw []byte) (parsedOpenAPISpec, bool) {
 
 	ops := map[string]bool{}
 	pathsAny := map[string]bool{}
+	strippedOps := map[string]bool{}
+	strippedAny := map[string]bool{}
 	for rawPath, pathItem := range doc.Paths {
 		if !strings.HasPrefix(strings.TrimSpace(rawPath), "/") {
 			continue
 		}
 		norm := normalizeDriftPath(rawPath)
+		normStripped := stripStandardAPIPrefixes(norm)
 		for key := range pathItem {
 			method, ok := validOpenAPIMethods[strings.ToLower(strings.TrimSpace(key))]
 			if !ok {
@@ -434,6 +565,10 @@ func parseOpenAPISpec(relSlash string, raw []byte) (parsedOpenAPISpec, bool) {
 			}
 			ops[method+" "+norm] = true
 			pathsAny[norm] = true
+			for _, sp := range normStripped {
+				strippedOps[method+" "+sp] = true
+				strippedAny[sp] = true
+			}
 			for _, bp := range basePaths {
 				full := joinBasePath(bp, norm)
 				ops[method+" "+full] = true
@@ -450,11 +585,13 @@ func parseOpenAPISpec(relSlash string, raw []byte) (parsedOpenAPISpec, bool) {
 	}
 
 	return parsedOpenAPISpec{
-		relPath:   relSlash,
-		scope:     specScopeDir(relSlash),
-		basePaths: basePaths,
-		ops:       ops,
-		pathsAny:  pathsAny,
+		relPath:     relSlash,
+		scope:       specScopeDir(relSlash),
+		basePaths:   basePaths,
+		ops:         ops,
+		pathsAny:    pathsAny,
+		strippedOps: strippedOps,
+		strippedAny: strippedAny,
 	}, true
 }
 

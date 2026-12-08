@@ -1,9 +1,11 @@
 package endpoints_test
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bhanuharya/secure-development-tools/internal/config"
 	"github.com/bhanuharya/secure-development-tools/internal/endpoints"
@@ -1112,5 +1114,168 @@ paths:
 	}
 	if drift[0].Severity.Canonical != finding.SevLow {
 		t.Errorf("all-authenticated sparse spec summary severity = %q, want low", drift[0].Severity.Canonical)
+	}
+}
+
+func TestAnalyzeWithRootOpenAPIDrift_GatewayRelativeCustomerSpecMatchesAppPrefix(t *testing.T) {
+	dir := t.TempDir()
+	// Spec 1: internal spec written with the app's own /api/v1 prefix.
+	mustWriteFile(t, filepath.Join(dir, "docs", "internal-openapi.yaml"), `openapi: 3.0.3
+info:
+  title: Internal API
+  version: 1.0.0
+paths:
+  /api/v1/admin/jobs:
+    get:
+      summary: List jobs
+`)
+	// Spec 2: customer-facing spec whose paths are relative to an API gateway
+	// mount (/v1/svc/core), while the service code serves /api/v1/...
+	mustWriteFile(t, filepath.Join(dir, "docs", "customer-openapi.yaml"), `openapi: 3.0.3
+info:
+  title: Customer API
+  version: 1.0.0
+servers:
+  - url: https://api.example.com/v1/svc/core
+paths:
+  /catalog-items/list:
+    get:
+      summary: List catalog items
+  /catalog-items/{itemId}:
+    get:
+      summary: Get catalog item
+`)
+
+	inv := &endpoints.Inventory{
+		Schema: endpoints.Schema,
+		Root:   ".",
+		Routes: []endpoints.Route{
+			{Service: ".", Framework: "spring-mvc", Method: "GET", Path: "/api/v1/admin/jobs", Handler: "listJobs", File: "Controller.java", Line: 10, Protection: endpoints.ProtRole, Roles: []string{"ADMIN"}, Evidence: []string{"role"}, Confidence: "high"},
+			{Service: ".", Framework: "spring-mvc", Method: "GET", Path: "/api/v1/catalog-items/list", Handler: "listCatalog", File: "Controller.java", Line: 20, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			{Service: ".", Framework: "spring-mvc", Method: "GET", Path: "/api/v1/catalog-items/{id}", Handler: "getCatalog", File: "Controller.java", Line: 30, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+		},
+	}
+
+	fs, err := endpoints.AnalyzeWithRoot(dir, inv, config.Defaults().Endpoints)
+	if err != nil {
+		t.Fatalf("AnalyzeWithRoot: %v", err)
+	}
+	for _, f := range fs {
+		if f.Rule.ID == endpoints.RuleUndocumentedRoute {
+			t.Fatalf("expected customer gateway-relative spec to match /api/v1 code routes with zero drift findings, got: %+v", f)
+		}
+	}
+
+	// Verify conflicting API versions do NOT falsely match: /api/v2/admin/jobs
+	// must NOT match /api/v1/admin/jobs in internal-openapi.yaml.
+	inv.Routes = append(inv.Routes, endpoints.Route{
+		Service: ".", Framework: "spring-mvc", Method: "GET", Path: "/api/v2/admin/jobs",
+		Handler: "listJobsV2", File: "Controller.java", Line: 40,
+		Protection: endpoints.ProtRole, Roles: []string{"ADMIN"}, Evidence: []string{"role"}, Confidence: "high",
+	})
+	fs2, err := endpoints.AnalyzeWithRoot(dir, inv, config.Defaults().Endpoints)
+	if err != nil {
+		t.Fatalf("AnalyzeWithRoot: %v", err)
+	}
+	var drift []*finding.Finding
+	for _, f := range fs2 {
+		if f.Rule.ID == endpoints.RuleUndocumentedRoute {
+			drift = append(drift, f)
+		}
+	}
+	if len(drift) != 1 || drift[0].Metadata["endpoint"] != "GET /api/v2/admin/jobs" {
+		t.Fatalf("expected only GET /api/v2/admin/jobs to be reported as undocumented, got: %+v", drift)
+	}
+}
+
+func TestAnalyzeWithRootBOLA_ScalesLinearlyOn440JavaRoutes(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteFile(t, filepath.Join(dir, "pom.xml"), "<project/>")
+
+	var padLines strings.Builder
+	for k := 0; k < 60; k++ {
+		fmt.Fprintf(&padLines, "    private String field%d;\n", k)
+	}
+	padding := padLines.String()
+
+	for i := 0; i < 200; i++ {
+		mustWriteFile(t, filepath.Join(dir, "src", "main", "java", "com", "example", fmt.Sprintf("Domain%03dService.java", i)), fmt.Sprintf(`package com.example;
+public class Domain%03dService {
+%s
+    public Record%03d getById(Long id) {
+        return repo%03d.findById(id).orElseThrow();
+    }
+    public Record%03d updateItem(Long id, UpdateDto dto) {
+        Record%03d r = repo%03d.findById(id).orElseThrow();
+        r.setLastModifiedBy(SecurityUtils.getCurrentUserLogin().orElse("system"));
+        return repo%03d.save(r);
+    }
+    public Record%03d getOwned(Long id) {
+        String caller = SecurityUtils.getCurrentUserLogin().orElseThrow();
+        return repo%03d.findByIdAndOwnerId(id, caller).orElseThrow();
+    }
+}
+`, i, padding, i, i, i, i, i, i, i, i))
+	}
+
+	var routes []endpoints.Route
+	for c := 0; c < 44; c++ {
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "package com.example;\npublic class Controller%02d {\n", c)
+		fmt.Fprintf(&sb, "    private final Domain%03dService domain%03dService;\n", c, c)
+		line := 4
+		for r := 0; r < 10; r++ {
+			method := "GET"
+			ann := "@GetMapping"
+			path := fmt.Sprintf("/api/v1/domain-%02d/items-%d/{itemId}", c, r)
+			if r%3 == 1 {
+				method = "PUT"
+				ann = "@PutMapping"
+			}
+			fmt.Fprintf(&sb, "    %s(%q)\n", ann, path)
+			fmt.Fprintf(&sb, "    public ResponseEntity<Object> handle%d(@PathVariable Long itemId, @RequestBody UpdateDto dto) {\n", r)
+			fmt.Fprintf(&sb, "        log.info(\"handling {}\", itemId);\n")
+			fmt.Fprintf(&sb, "        validator.check(dto);\n")
+			fmt.Fprintf(&sb, "        helper.prepare(itemId, dto);\n")
+			fmt.Fprintf(&sb, "        mapper.toRequest(dto);\n")
+			switch r % 3 {
+			case 1:
+				fmt.Fprintf(&sb, "        return ResponseEntity.ok(domain%03dService.updateItem(itemId, dto));\n", c)
+			case 2:
+				fmt.Fprintf(&sb, "        return ResponseEntity.ok(domain%03dService.getOwned(itemId));\n", c)
+			default:
+				fmt.Fprintf(&sb, "        return ResponseEntity.ok(domain%03dService.getById(itemId));\n", c)
+			}
+			fmt.Fprintf(&sb, "    }\n")
+			routes = append(routes, endpoints.Route{
+				Service:    ".",
+				Framework:  "spring-mvc",
+				Method:     method,
+				Path:       path,
+				Handler:    fmt.Sprintf("Controller%02d.handle%d", c, r),
+				File:       fmt.Sprintf("src/main/java/com/example/Controller%02d.java", c),
+				Line:       line,
+				Protection: endpoints.ProtAuthenticated,
+				Evidence:   []string{"auth"},
+				Confidence: "high",
+			})
+			line += 8
+		}
+		sb.WriteString("}\n")
+		mustWriteFile(t, filepath.Join(dir, "src", "main", "java", "com", "example", fmt.Sprintf("Controller%02d.java", c)), sb.String())
+	}
+
+	inv := &endpoints.Inventory{Schema: endpoints.Schema, Root: ".", Routes: routes}
+	start := time.Now()
+	fs, err := endpoints.AnalyzeWithRoot(dir, inv, config.Defaults().Endpoints)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("AnalyzeWithRoot: %v", err)
+	}
+	if len(fs) != 308 {
+		t.Fatalf("want 308 BOLA findings across 440 routes (44 * 7 unscoped), got %d", len(fs))
+	}
+	if elapsed > 10*time.Second {
+		t.Fatalf("440-route analysis took %v (want well under 10s)", elapsed)
 	}
 }

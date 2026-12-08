@@ -292,7 +292,7 @@ func analyzeBOLA(root string, inv *Inventory, rules *conventionRules) []*finding
 			if rules.isPublicPath(rt.Path) {
 				continue
 			}
-			body, handlerFile, endLine, ok := extractHandlerBodyWithFile(absRoot, rt)
+			body, handlerFile, endLine, ok := extractHandlerBodyWithIndex(idx, absRoot, rt)
 			if !ok || strings.TrimSpace(body) == "" {
 				continue // soundness: unreadable or unresolvable handler -> stay silent
 			}
@@ -545,7 +545,17 @@ func extractHandlerBody(absRoot string, rt Route) (string, int, bool) {
 // extractHandlerBodyWithFile behaves like extractHandlerBody and additionally
 // returns the repo-relative slash path of the file containing the extracted body.
 func extractHandlerBodyWithFile(absRoot string, rt Route) (string, string, int, bool) {
-	src, ok := readConfinedFile(absRoot, rt.File)
+	return extractHandlerBodyWithIndex(nil, absRoot, rt)
+}
+
+func extractHandlerBodyWithIndex(idx *calleeIndex, absRoot string, rt Route) (string, string, int, bool) {
+	var src []byte
+	var ok bool
+	if idx != nil {
+		src, ok = idx.readFile(rt.File)
+	} else {
+		src, ok = readConfinedFile(absRoot, rt.File)
+	}
 	if !ok {
 		return "", "", 0, false
 	}
