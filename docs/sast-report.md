@@ -28,7 +28,7 @@ leaves Needs a Decision, Fix First and the Review Notes.
 |---|---|
 | Cover | Logo (when supplied), scope link, metadata (scanners, totals, coverage gaps), Executive Summary (it opens with a summary of actions and at most five Top risks lines), Findings Summary, Changes Since Previous Scan, contents (a Word TOC field with clickable entries) |
 | Fix First | The open P1 and P2 code, secret and configuration findings grouped into actions (one rule, or one merged set, in one file at one priority; routes listed), most urgent first, with the impact, what to do and what set the priority (Why); then a Dependency upgrades table of the P1 and P2 upgrade actions |
-| AI Change Review / AI Code Review | Reports with `--ai-change-review` only: the most serious items of the AI review of a pull request's changes (AI Change Review) or of a whole branch (AI Code Review, see Change review below), not verified and outside the priorities, the gate and SonarQube. On the cover too (one row and one Executive Summary line) |
+| AI Change Review / AI Code Review | Reports with `--ai-change-review` only: top-5 summary of the most serious items followed by an **All items** table listing every item from the AI review of a pull request's changes (AI Change Review) or of a whole branch (AI Code Review, see Change review below), plus review completeness notes and Coverage Gaps. Not verified and outside the priorities, the gate and SonarQube. On the cover too (one row and one Executive Summary line) |
 | 1. Code Security | Per rule: severity, type, status, assignee, risk, then the findings with their assessment (see layout below), then the recommendation for the findings not assessed as false positives |
 | 2. Secret Leaks | Grouped by secret type and file (gitleaks and SonarQube reports of the same file collapse); still-in-code first, Firebase/Google client keys last ("restrict, don't rotate") |
 | 3. Dependencies & Configuration | Upgrade actions first (see Dependency upgrade actions below), then one row per vulnerable package with all its advisories and one **Upgrade To** version (the lowest release that fixes all of them), reachability; Trivy configuration checks |
@@ -217,19 +217,26 @@ credentials, financial, personal, internal or none) and says what to verify; it 
 and never enters SonarQube. Tests, lock files and non-code files are not sent, secret values are redacted, and
 files beyond the per-review limit are named as unread rather than silently skipped.
 The pull request's report (`--ai-change-review ai-change-review.json`, which `reports.sh` passes) shows the
-serious part of it in an **AI Change Review** section after Fix First: items at high severity, and medium ones about
-access control (`bola-idor`, `bfla-authz`, `tenant-isolation`) or about credentials, financial or personal data.
-Items that describe one problem (the same kind of abuse at the same place, or under titles that share most of
-their words, such as a handler and the service it calls) are one item, the other places listed under Also at.
-Items in a file the review read only in part are left out: the model did not see all of that change, and those
-were the least reliable. At most five are shown, most severe and most sensitive data first; the section counts
-what it left out and points to `ai-change-review.md` for the rest. When nothing qualifies it says so, so a
-reader can tell a quiet review from one that did not run (then there is no section).
+serious part of it first in an **AI Change Review** section after Fix First (and keeps the top-5 summary on the
+cover and in the Pull Request section): items at high severity, and medium ones about access control
+(`bola-idor`, `bfla-authz`, `tenant-isolation`) or about credentials, financial or personal data. Items that
+describe one problem (the same kind of abuse at the same place, or under titles that share most of their words,
+such as a handler and the service it calls) are one summary item, the other places listed under Also at. Items in
+a file the review read only in part are left out of the top-5 summary because the model did not see all of that
+change. Right below the summary, an **All items** table lists every item reported by the review (including
+over-cap, lower-severity, duplicate, and partial-file items) sorted by severity, data sensitivity, and access
+control, with `file:line`, severity, abuse class, data exposed, description, and what to check (plus any verifier
+note). Every text field from the JSON passes through the report's secret redaction before rendering. Skipped
+files (`files_over_limit`), files read only in part (`files_partial`), failed model calls (`failed_calls`), and
+early stops (`stopped`) are reported both in the section and in **Coverage Gaps**, so an incomplete review never
+reads as "nothing found" or "None found". When a complete review finds nothing qualifying it says so, so a reader
+can tell a quiet review from one that did not run (then there is no section).
 A branch scan can have the same review of the whole branch (`--whole-branch`, on with `SDT_AI_BRANCH_REVIEW=1`):
 every code file of the branch is sent as if it were added, highest-risk files first, and the report calls the
-section **AI Code Review**. Files are remembered as above, so a rescan of the branch sends only the files that
-changed. It reads only the branch's own code: a problem that depends on a library (for example a helper that
-does not verify a token's signature) needs a person or the library's own review.
+section **AI Code Review** (with the same top-5 summary, **All items** table, and completeness gaps). Files are
+remembered as above, so a rescan of the branch sends only the files that changed. It reads only the branch's own
+code: a problem that depends on a library (for example a helper that does not verify a token's signature) needs a
+person or the library's own review.
 A rescan reads the same: each file's review is remembered per repository (under `$SDT_STATE_DIR/ai-change-review/`,
 or `SDT_DIFF_REVIEW_MEMORY`), and a file whose change, context, model and reasoning depth are the same as in an
 earlier review is not sent again; its earlier items are reused word for word. A file the pull request changed since

@@ -2298,22 +2298,65 @@ def _change_review_rank(item: dict) -> tuple:
             0 if item.get("verified") else 1, str(item.get("path")), line if isinstance(line, int) else 0)
 
 
+CHANGE_REVIEW_RAW_FIELDS = frozenset({"path", "severity", "confidence", "abuse_class", "data_exposed"})
+
+
 def _plain_dashes(item: dict) -> dict:
     """The model's text with en and em dashes as plain hyphens, as in the rest of the report."""
     return {k: " ".join(v.replace("\u2014", " - ").replace("\u2013", "-").split()) if isinstance(v, str) else v
             for k, v in item.items()}
 
 
-def change_review(review: dict, limit: int = CHANGE_REVIEW_MAX) -> dict:
+def _redact_text(text: str, path: str, withheld: set) -> str:
+    return sdt_advisory.redact(text, path=path, withheld=withheld)
+
+
+def _short_paths(paths: list[str], limit: int = 3) -> str:
+    if len(paths) <= limit:
+        return ", ".join(paths)
+    return ", ".join(paths[:limit]) + f" and {len(paths) - limit} more"
+
+
+def change_review(review: dict, limit: int = CHANGE_REVIEW_MAX, withheld: set | None = None) -> dict:
     """What the report shows of an AI change review (ai-change-review.json from sdt_review_diff.py).
 
-    Items at high severity, and medium ones about access control or about credentials, financial or personal
-    data; one item per problem (the others are named under Also at); items in a file the review read only
-    in part are left out, because the model did not see all of that change; at most `limit`, most severe
-    and most sensitive data first. Counts what was left out, so the section can say where the rest is."""
-    items = [_plain_dashes(f) for f in review.get("findings") or []
-             if isinstance(f, dict) and f.get("path") and f.get("title")]
-    partial = set(review.get("files_partial") or [])
+    Keeps the top `limit` qualifying deduplicated items for the summary (`items`) and every reported item
+    sorted by `_change_review_rank()` for the full table (`all_items`), passing all text fields through
+    `sdt_advisory.redact` and `scrub` so secret values never reach the report. Also records review
+    completeness (`files_over_limit`, `files_partial`, `failed_calls`, `stopped`)."""
+    withheld = set() if withheld is None else withheld
+    raw_items = [f for f in review.get("findings") or [] if isinstance(f, dict) and f.get("path") and f.get("title")]
+    # Pass 1: discover and redact secret patterns in every text field (using the item's path for config patterns).
+    redacted_items = []
+    for f in raw_items:
+        item_path = str(f.get("path") or "")
+        redacted_items.append({
+            k: (_redact_text(v, item_path, withheld) if isinstance(v, str) and k not in CHANGE_REVIEW_RAW_FIELDS else v)
+            for k, v in f.items()
+        })
+    model = _redact_text(str(review.get("model") or ""), "", withheld)
+    reasoning = _redact_text(str(review.get("reasoning") or ""), "", withheld)
+    stopped = _redact_text(str(review.get("stopped") or ""), "", withheld)
+    # Pass 2: scrub echoes of any withheld secret across all fields, then normalize dashes.
+    items = []
+    for f in redacted_items:
+        scrubbed = {
+            k: (sdt_advisory.scrub(v, withheld) if isinstance(v, str) and k not in CHANGE_REVIEW_RAW_FIELDS else v)
+            for k, v in f.items()
+        }
+        items.append(_plain_dashes(scrubbed))
+    model = " ".join(sdt_advisory.scrub(model, withheld).replace("\u2014", " - ").replace("\u2013", "-").split())
+    reasoning = " ".join(sdt_advisory.scrub(reasoning, withheld).replace("\u2014", " - ").replace("\u2013", "-").split())
+    stopped = " ".join(sdt_advisory.scrub(stopped, withheld).replace("\u2014", " - ").replace("\u2013", "-").split())
+
+    files_partial = [str(p) for p in (review.get("files_partial") or []) if p]
+    files_over_limit = [str(p) for p in (review.get("files_over_limit") or []) if p]
+    try:
+        failed_calls = max(int(review.get("failed_calls") or 0), 0)
+    except (TypeError, ValueError):
+        failed_calls = 0
+
+    partial = set(files_partial)
     candidates = [f for f in items if _change_review_shown(f)]
     kept: list[dict] = []
     duplicates = 0
@@ -2324,12 +2367,16 @@ def change_review(review: dict, limit: int = CHANGE_REVIEW_MAX) -> dict:
         else:
             first["also_at"].append(f"{item['path']}:{item.get('line', '?')}")
             duplicates += 1
-    return {"model": str(review.get("model") or ""), "reasoning": str(review.get("reasoning") or ""),
+    all_items = [{**item, "partial": item["path"] in partial}
+                 for item in sorted(items, key=_change_review_rank)]
+    return {"model": model, "reasoning": reasoning,
             "branch": review.get("mode") == "branch",
             "files_read": len(review.get("files_reviewed") or []), "total": len(items), "items": kept[:limit],
+            "all_items": all_items,
             "over_cap": max(len(kept) - limit, 0), "lower": len(items) - len(candidates),
             "partly": sum(1 for f in candidates if f["path"] in partial), "duplicates": duplicates,
-            "over_limit": len(review.get("files_over_limit") or []), "stopped": str(review.get("stopped") or "")}
+            "over_limit": len(files_over_limit), "files_over_limit": files_over_limit,
+            "files_partial": files_partial, "failed_calls": failed_calls, "stopped": stopped}
 
 
 def load_change_review(path: Path | None) -> dict | None:
@@ -2351,16 +2398,88 @@ def change_review_title(review: dict) -> str:
     return "AI Code Review" if review.get("branch") else "AI Change Review"
 
 
+def change_review_coverage_gaps(review: dict | None) -> list[str]:
+    """Coverage Gaps lines describing skipped, partial, failed, or early-stopped AI review coverage."""
+    if not review:
+        return []
+    title = change_review_title(review)
+    branch = review.get("branch", False)
+    noun = "code file" if branch else "changed code file"
+    gaps: list[str] = []
+    over_paths = [str(p) for p in (review.get("files_over_limit") or []) if p]
+    over_count = max(int(review.get("over_limit") or 0), len(over_paths))
+    if over_count:
+        detail = f": {_short_paths(over_paths)}" if over_paths else ""
+        gaps.append(f"{title}: {plural(over_count, noun)} {'was' if over_count == 1 else 'were'} not read "
+                    f"(over the file limit{detail}).")
+    partial_paths = [str(p) for p in (review.get("files_partial") or []) if p]
+    if partial_paths:
+        gaps.append(f"{title}: {plural(len(partial_paths), noun)} "
+                    f"{'was' if len(partial_paths) == 1 else 'were'} read only in part "
+                    f"({_short_paths(partial_paths)}).")
+    failed_calls = int(review.get("failed_calls") or 0)
+    if failed_calls:
+        gaps.append(f"{title}: {plural(failed_calls, 'model call')} failed; affected files were not fully reviewed.")
+    stopped = str(review.get("stopped") or "").strip()
+    if stopped:
+        gaps.append(f"{title}: review stopped early ({stopped}); remaining files were not read.")
+    return gaps
+
+
+def change_review_incomplete(review: dict | None) -> bool:
+    """True when the AI review skipped files, cut files short, had failed calls, or stopped early."""
+    return bool(change_review_coverage_gaps(review))
+
+
 def change_review_summary(review: dict) -> str:
-    """The cover and Executive Summary wording."""
+    """The cover, Pull Request section, and Executive Summary wording."""
     shown = len(review["items"])
     if shown:
         return f"{plural(shown, 'item')} to check, not verified"
+    if change_review_incomplete(review):
+        return "incomplete: no qualifying items in the files read (some files were skipped, cut short, or failed; see Coverage Gaps)"
     return "nothing at high severity or about access control, credentials, financial or personal data"
 
 
+def _change_review_abuse_label(item: dict) -> str:
+    raw = item.get("abuse_class") or "other"
+    label = CHANGE_REVIEW_CLASS_TEXT.get(raw)
+    if label:
+        return label.split(":", 1)[0]
+    return str(raw)
+
+
+def _change_review_description(item: dict) -> str:
+    title = str(item.get("title") or "").strip()
+    extra = str(item.get("description") or item.get("evidence") or item.get("attack_scenario") or "").strip()
+    if title and extra and extra.lower() != title.lower():
+        sep = " " if title.endswith((".", "!", "?")) else ". "
+        text = f"{title}{sep}{extra}"
+    else:
+        text = title or extra
+    if item.get("partial"):
+        text = f"{text} (file read in part)" if text else "(file read in part)"
+    return text
+
+
+def _change_review_check_cell(item: dict) -> str:
+    check = str(item.get("check") or item.get("fix") or "").strip()
+    note = str(item.get("verifier_note") or item.get("verification_note") or "").strip()
+    verified = bool(item.get("verified"))
+    verifier_text = ""
+    if note:
+        prefix = "Verified: " if verified else "Verifier: "
+        verifier_text = prefix + note
+    elif verified:
+        verifier_text = "Verified: a second, sceptical review agreed."
+    if check and verifier_text:
+        sep = " " if check.endswith((".", "!", "?")) else ". "
+        return f"{check}{sep}{verifier_text}"
+    return check or verifier_text or "-"
+
+
 def change_review_section(review: dict, where) -> list[str]:
-    """The AI Change Review section. `where(path, line)` gives the Where cell (a link when the source is linked)."""
+    """The AI Change Review / AI Code Review section. `where(path, line)` gives the Where cell."""
     branch = review.get("branch", False)
     read = ("read the code of this branch, highest-risk files first," if branch
             else "read the lines this pull request changes")
@@ -2373,10 +2492,17 @@ def change_review_section(review: dict, where) -> list[str]:
     out.append(para(run(f"{model}, {plural(review['files_read'], 'code file' if branch else 'changed file')} read.",
                         size=18, color="4B5563"), before=0))
     items = review["items"]
+    incomplete = change_review_incomplete(review)
     if not items:
-        out.append(para(run("Nothing to check: the review found no problem at high severity, and none about access "
-                            "control or about credentials, financial or personal data, in the "
-                            + ("code it read." if branch else "changed lines."))))
+        if incomplete:
+            out.append(para(run(
+                "Incomplete review: no qualifying items were found in the files read, but some files were skipped, "
+                "read only in part, or failed to review (see completeness notes below and Coverage Gaps)."
+            )))
+        else:
+            out.append(para(run("Nothing to check: the review found no problem at high severity, and none about access "
+                                "control or about credentials, financial or personal data, in the "
+                                + ("code it read." if branch else "changed lines."))))
     else:
         out.append(data_table([("No.", 600), ("Severity", 1000), ("Problem", 4280), ("Data", 1200), ("Where", 3000)],
                               [[i, str(f.get("severity", "")).capitalize(), f["title"],
@@ -2404,17 +2530,51 @@ def change_review_section(review: dict, where) -> list[str]:
         hidden = review["lower"] + review["partly"] + review["over_cap"]
         out.append(para(run(f"The review listed {plural(review['total'], 'item')}: {len(items)} shown, "
                             + ", ".join(left) + "."
-                            + (" The ones not shown are in ai-change-review.md next to this report." if hidden else ""),
+                            + (" Every item is listed in the All items table below and in ai-change-review.md "
+                               "next to this report." if hidden else ""),
                             size=18, color="4B5563")))
-    if review["over_limit"]:
+    noun = "code file" if branch else "changed code file"
+    if review.get("over_limit"):
         one = review["over_limit"] == 1
-        noun = "code file" if branch else "changed code file"
         out.append(para(run(f"{plural(review['over_limit'], noun)} {'was' if one else 'were'} not read "
                             f"(more than the review's file limit): review {'it' if one else 'them'} by hand.",
                             size=18, color="4B5563")))
-    if review["stopped"]:
-        out.append(para(run(f"The review stopped early ({review['stopped']}): some changed files were not read.",
+    partial_paths = [str(p) for p in (review.get("files_partial") or []) if p]
+    if partial_paths:
+        out.append(para(run(f"Only the first part of {plural(len(partial_paths), noun)} was read: "
+                            + ", ".join(partial_paths) + ".", size=18, color="4B5563")))
+    failed_calls = int(review.get("failed_calls") or 0)
+    if failed_calls:
+        out.append(para(run(f"{plural(failed_calls, 'model call')} failed: affected files were not fully reviewed.",
                             size=18, color="4B5563")))
+    if review.get("stopped"):
+        out.append(para(run(f"The review stopped early ({review['stopped']}): some "
+                            f"{'code files' if branch else 'changed files'} were not read.",
+                            size=18, color="4B5563")))
+    all_items = review.get("all_items") or []
+    if all_items:
+        out.append(section_heading("All items", 2, "sec_ai_change_all"))
+        out.append(para(run(
+            f"Every item reported by the review ({plural(len(all_items), 'item')}), sorted by severity, "
+            "sensitive data, and access control. None are verified: confirm each one in the code before acting on it.",
+            size=18, color="4B5563",
+        ), before=0))
+        out.append(data_table(
+            [("Where", 1900), ("Severity", 850), ("Abuse Class", 1450), ("Data", 950),
+             ("Description", 2430), ("What to Check", 2500)],
+            [
+                [
+                    where(f["path"], f.get("line")),
+                    str(f.get("severity", "")).capitalize(),
+                    _change_review_abuse_label(f),
+                    CHANGE_REVIEW_DATA_TEXT.get(f.get("data_exposed", ""), "-"),
+                    _change_review_description(f),
+                    _change_review_check_cell(f),
+                ]
+                for f in all_items
+            ],
+            severity_col=1,
+        ))
     return out
 
 
@@ -2544,12 +2704,17 @@ def body(report: Report, src_root: Path | None, logo: str = "") -> tuple[str, Li
             return code_url(report.source_base, occs[0].path, [o.line for o in occs])
         return next((o.link for o in occs if o.link), "")
 
-    def where(path: str, line) -> object:
+    def where_cell(path: str, line) -> object:
         """A Where cell: path:line, linked to the source at the scanned commit when there is a source link."""
         text = f"{path}:{line}" if line else path
         if not bitbucket or not path:
             return text
         return (text, link_run(text, links.rid(code_url(report.source_base, path, [line] if line else [])), 18))
+
+    all_coverage = list(report.coverage)
+    for gap in change_review_coverage_gaps(report.change_review):
+        if gap not in all_coverage:
+            all_coverage.append(gap)
 
     link_header = "File (opens Bitbucket)" if bitbucket else "File (opens SonarQube)"
     total = sum(n for n, _, _ in counts.values())
@@ -2573,12 +2738,12 @@ def body(report: Report, src_root: Path | None, logo: str = "") -> tuple[str, Li
             *([(change_review_title(report.change_review), change_review_summary(report.change_review).capitalize())]
               if report.change_review else []),
             ("Service Exposure", exposure[0].upper() + exposure[1:]),
-            ("Coverage Gaps", f"{len(report.coverage)} (see Review Notes)" if report.coverage else "None found"),
+            ("Coverage Gaps", f"{len(all_coverage)} (see Review Notes)" if all_coverage else "None found"),
             ("Report Date", date_text)]
     parts.append(table([3096, 6984], [trow(tcell(k, 3096, fill="E6EEF7", bold=True, color=BRAND_COLOR) + tcell(v, 6984))
                                       for k, v in meta]))
     if report.pull_request:  # what the pull request adds, before the whole branch
-        parts += pull_request_section(report, where)
+        parts += pull_request_section(report, where_cell)
     parts.append(section_heading("Executive Summary", 1, "sec_summary"))
     parts += [para(run(text)) for text in executive_summary(report)]
     risks = top_risks(report)
@@ -2613,6 +2778,8 @@ def body(report: Report, src_root: Path | None, logo: str = "") -> tuple[str, Li
     parts.append(internal_link("Fix First", "sec_fix_first"))
     if report.change_review:
         parts.append(internal_link(change_review_title(report.change_review), "sec_ai_change"))
+        if report.change_review.get("all_items"):
+            parts.append(internal_link("All items", "sec_ai_change_all", indent=360))
     parts.append(internal_link("1. Code Security", "sec_code"))
     parts += [internal_link(f"1.{n} {g.name} [{rule_ref(g.rule)}] ({len(g.occurrences)})", f"sec_code_{n}", indent=360)
               for n, g in enumerate(report.code, 1)]
@@ -2669,7 +2836,7 @@ def body(report: Report, src_root: Path | None, logo: str = "") -> tuple[str, Li
 
     # ------------------------------------------------ AI change review (pull requests): advisory, after Fix First
     if report.change_review:
-        parts += change_review_section(report.change_review, where)
+        parts += change_review_section(report.change_review, where_cell)
 
     # ------------------------------------------------ 1. code security
     parts.append(section_heading("1. Code Security", 1, "sec_code", page_break=True))
@@ -2870,8 +3037,8 @@ def body(report: Report, src_root: Path | None, logo: str = "") -> tuple[str, Li
     parts.append(section_heading("Review Notes", 1, "sec_notes"))
     parts += [bullet(note) for note in review_notes(report)]
     parts.append(section_heading("Coverage", 2, "sec_coverage"))
-    parts += [bullet(gap) for gap in report.coverage] or [para(run("All scanners completed; no coverage gaps were "
-                                                                    "reported for this scan."))]
+    parts += [bullet(gap) for gap in all_coverage] or [para(run("All scanners completed; no coverage gaps were "
+                                                                "reported for this scan."))]
     return "".join(parts), links
 
 
@@ -2941,7 +3108,13 @@ def _redact_report(report: Report, src_root: Path | None) -> tuple[Report, set]:
     # Complete files retain credential context even when a rendered snippet starts inside a map.
     if src_root:
         root = src_root.resolve()
-        for path in {o.path for g in report.code for o in g.occurrences}:
+        paths = {o.path for g in report.code for o in g.occurrences if o.path}
+        if report.change_review:
+            for key in ("items", "all_items"):
+                for item in report.change_review.get(key) or []:
+                    if isinstance(item, dict) and item.get("path"):
+                        paths.add(str(item["path"]))
+        for path in paths:
             target = (root / path).resolve()
             if root in target.parents and target.is_file():
                 sdt_advisory.redact(target.read_text(encoding="utf-8", errors="replace"), path, withheld)
@@ -3335,12 +3508,14 @@ def main() -> int:
             endpoints = load_endpoints(endpoints_path)
         except (OSError, ValueError) as exc:  # a report without the section is better than no report
             print(f"sdt_to_docx: endpoints not used ({exc}); report without the Endpoints section", file=sys.stderr)
+    ai_review = load_change_review(args.ai_change_review)
     report = Report(project, args.repository or name, scope, args.scope_url, args.commit, source,
                     found["code"], found["secret"], found["dependency"], found["config"], date.today(), ai,
-                    None, "", coverage_gaps(args.coverage, args.findings) + (endpoints.coverage_gaps() if endpoints else []),
+                    None, "", coverage_gaps(args.coverage, args.findings) + (endpoints.coverage_gaps() if endpoints else [])
+                    + change_review_coverage_gaps(ai_review),
                     args.source_url or bitbucket_base(args.repository, args.commit), args.link_to, resolved, ctx,
                     endpoints, kev=kev, src_root=args.src_root,
-                    change_review=load_change_review(args.ai_change_review), pull_request=pull_request)
+                    change_review=ai_review, pull_request=pull_request)
     tag_secret_values(report.secrets, args.src_root)
     state = report_state(report, args.src_root)
     if args.previous_state and args.previous_state.is_file():

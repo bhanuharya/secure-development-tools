@@ -1,0 +1,37 @@
+{
+  "schema": "sdt-endpoints/v1",
+  "root": ".",
+  "routes": [
+    {
+      "service": ".",
+      "framework": "fiber",
+      "method": "POST",
+      "path": "/api/auth/revoke",
+      "handler": "revokeToken",
+      "file": "main.go",
+      "line": 10,
+      "protection": "authenticated",
+      "evidence": [
+        "main.go:8 middleware VerifyBasic on group /api/auth"
+      ],
+      "confidence": "high"
+    },
+    {
+      "service": ".",
+      "framework": "fiber",
+      "method": "POST",
+      "path": "/api/auth/token",
+      "handler": "issueToken",
+      "file": "main.go",
+      "line": 9,
+      "protection": "authenticated",
+      "evidence": [
+        "main.go:8 middleware VerifyBasic on group /api/auth"
+      ],
+      "confidence": "high"
+    }
+  ],
+  "summary": {
+    "authenticated": 2
+  }
+}

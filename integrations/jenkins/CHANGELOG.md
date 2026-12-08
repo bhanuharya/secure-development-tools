@@ -7,6 +7,16 @@
   **All routes** table (Method, Path, Protection, Roles, File:line, capped at 60 rows with overflow pointing to
   `out/sdt/endpoints.json` and `out/sdt/endpoints-openapi.json` in the build artifacts) to `4. Endpoints`, while
   keeping existing tables and wording unchanged.
+- Report (AI Change Review / AI Code Review): the Word report now carries every item from `ai-change-review.json`
+  in an **All items** table inside the AI Change Review (or AI Code Review) section, sorted by severity, sensitive
+  data, and access control, while keeping the top-5 summary on the cover and in the Pull Request section. Skipped
+  files (`files_over_limit`), partial files (`files_partial`), failed model calls (`failed_calls`), and early stops
+  (`stopped`) are shown in the section and added to **Coverage Gaps** so incomplete reviews never read as "nothing
+  found" or "None found". All text fields are passed through secret redaction.
+- Endpoints (auth gates): added credential-scheme subjects (`basic`, `bearer`, `digest`, `apikey`) to the
+  word-token gate matcher (`authSubjectWords`) alongside the two-word `api` + `key` form so middleware such as
+  `VerifyBasic`, `CheckBasicAuth`, `VerifyBearer`, `ValidateApiKey`, and `RequireAPIKey` are recognised as
+  authentication gates and routes behind them are not reported as public or weaker than a previous scan.
 - Endpoints (`requirePrincipalCheck`): when a route invariant requires a principal or owner check and the
   handler body cannot be resolved, the invariant now fails closed ("could not check caller, owner, or tenant
   identity") instead of silently passing. Builds with `requirePrincipalCheck` invariants may now fail on
