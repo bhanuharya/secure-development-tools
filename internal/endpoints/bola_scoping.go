@@ -1,7 +1,6 @@
 package endpoints
 
 import (
-	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -18,25 +17,27 @@ var explicitOwnershipCallRe = regexp.MustCompile(
 const auditFieldPattern = `(?:created_?by|create_?by|updated_?by|update_?by|modified_?by|last_?modified_?by|last_?updated_?by|deleted_?by|removed_?by|archived_?by|edited_?by|changed_?by|audited_?by|audit_?by|audit_?user|performed_?by|action_?by|submitted_?by|reviewed_?by|approved_?by)(?:_?(?:id|user|name|login))?`
 
 var (
-	auditSetterStartRe  = regexp.MustCompile(`(?i)(?:\.|->)\s*(?:set|with)?_?` + auditFieldPattern + `\s*\(`)
-	auditMethodRefRe    = regexp.MustCompile(`(?i)\b[A-Za-z_][A-Za-z0-9_.]*(?:\(\))?\s*\.\s*ifPresent\s*\([^)]*::\s*(?:set|with)?` + auditFieldPattern + `\s*\)`)
-	auditFieldAssignRe  = regexp.MustCompile(`(?i)(?:\.|->|\[\s*["'])` + auditFieldPattern + `(?:["']\s*\])?\s*=`)
-	auditKVStartRe      = regexp.MustCompile(`(?i)(?:["']` + auditFieldPattern + `["']|\b` + auditFieldPattern + `)\s*:\s*`)
-	auditHelperCallRe   = regexp.MustCompile(`(?i)\b(?:auditLog|auditLogger|auditService|auditTrail)\s*\.\s*[A-Za-z_][A-Za-z0-9_]*\s*\(`)
-	scopingCallExprRe   = regexp.MustCompile(`((?:[A-Za-z_$][A-Za-z0-9_$]*(?:\.|::))*)([A-Za-z_$][A-Za-z0-9_$]*)!?\s*\(`)
-	principalTypeWordRe = regexp.MustCompile(`\b(?:Principal|Authentication|AuthenticationPrincipal|UserDetails|AuthenticatedUser|AuthUser|CurrentUser|UserClaims|TokenClaims|ReqData|Identity|Claims)\b`)
-	principalParamName  = regexp.MustCompile(`(?i)^(?:current_?user|auth_?user|logged_?in_?user|session_?user|principal|caller(?:_?id)?|actor_?user)$`)
-	javaTypedParamRe    = regexp.MustCompile(`\b(?:Principal|Authentication|UserDetails|AuthenticatedUser|AuthUser|CurrentUser|UserClaims|TokenClaims|Identity|Claims)(?:<[^>\n]+>)?\s+([A-Za-z_][A-Za-z0-9_]*)\b`)
-	typedColonParamRe   = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*[^,)]*\b(?:Principal|Authentication|UserDetails|AuthenticatedUser|AuthUser|CurrentUser|UserClaims|TokenClaims|ReqData|Identity|Claims)\b`)
-	pyDependsParamRe    = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^,=)]*)?=\s*Depends\s*\([^)]*(?:current_user|auth|principal|user|caller|session|token|identity)[^)]*\)`)
-	localVarAssignRe    = regexp.MustCompile(`^\s*(?:(?:final|const|let|var|val|mut)\s+)*(?:[A-Za-z_][A-Za-z0-9_<>?.,\[\]\s]*\s+)?([A-Za-z_][A-Za-z0-9_]*)(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)?\s*:?=\s*(.+)$`)
-	binaryCompareRe     = regexp.MustCompile(`([^;{}()\n,&|]+?)\s*(===|!==|==|!=)\s*([^;{}()\n,&|]+)`)
-	equalityMethodRe    = regexp.MustCompile(`([A-Za-z_$][A-Za-z0-9_$.()]*)\s*\.\s*(?:equals|equalsIgnoreCase|compareTo|contains|includes|has|isEqualTo|isNotEqualTo)\s*\(`)
-	staticEqualityRe    = regexp.MustCompile(`\b(?:Objects\.equals|strings\.EqualFold|subtle\.ConstantTimeCompare)\s*\(`)
-	membershipOpRe      = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_.]*)\s+(?:not\s+)?in\s+([A-Za-z_][A-Za-z0-9_.()]*)`)
-	principalAuthzCall  = regexp.MustCompile(`([A-Za-z_$][A-Za-z0-9_$.]*)\s*\.\s*(?:isAdmin|isStaff|hasRole|hasAnyRole|hasAuthority|hasPermission|owns|canAccess|canEdit|canView|canManage|isOwner)\s*\(`)
-	sqlUpdateAuditRe    = regexp.MustCompile(`(?i)\bUPDATE\s+\w+\s+SET\b[^;]*\b(?:updated_by|modified_by|last_modified_by|created_by|deleted_by)\s*=`)
-	sqlWhereOwnerRe     = regexp.MustCompile(`(?i)\bWHERE\b[^;'"` + "`" + `\n]*\b(?:user_id|owner_id|tenant_id|account_id|org_id|customer_id|client_id|created_by)\s*=`)
+	auditSetterStartRe   = regexp.MustCompile(`(?i)(?:\.|->)\s*(?:set|with)?_?` + auditFieldPattern + `\s*\(`)
+	auditMethodRefRe     = regexp.MustCompile(`(?i)\b[A-Za-z_][A-Za-z0-9_.]*(?:\(\))?\s*\.\s*ifPresent\s*\([^)]*::\s*(?:set|with)?` + auditFieldPattern + `\s*\)`)
+	auditFieldAssignRe   = regexp.MustCompile(`(?i)(?:\.|->|\[\s*["'])` + auditFieldPattern + `(?:["']\s*\])?\s*=`)
+	auditKVStartRe       = regexp.MustCompile(`(?i)(?:["']` + auditFieldPattern + `["']|\b` + auditFieldPattern + `)\s*:\s*`)
+	auditHelperCallRe    = regexp.MustCompile(`(?i)\b(?:auditLog|auditLogger|auditService|auditTrail)\s*\.\s*[A-Za-z_][A-Za-z0-9_]*\s*\(`)
+	scopingCallExprRe    = regexp.MustCompile(`((?:[A-Za-z_$][A-Za-z0-9_$]*(?:\.|::))*)([A-Za-z_$][A-Za-z0-9_$]*)!?\s*\(`)
+	principalTypeWordRe  = regexp.MustCompile(`\b(?:Principal|Authentication|AuthenticationPrincipal|UserDetails|AuthenticatedUser|AuthUser|CurrentUser|UserClaims|TokenClaims|ReqData|Identity|Claims)\b`)
+	principalParamName   = regexp.MustCompile(`(?i)^(?:current_?user|auth_?user|logged_?in_?user|session_?user|principal|caller(?:_?id)?|actor_?user)$`)
+	javaTypedParamRe     = regexp.MustCompile(`\b(?:Principal|Authentication|UserDetails|AuthenticatedUser|AuthUser|CurrentUser|UserClaims|TokenClaims|Identity|Claims)(?:<[^>\n]+>)?[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b`)
+	typedColonParamRe    = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*)[ \t]*:[ \t]*[^,)]*\b(?:Principal|Authentication|UserDetails|AuthenticatedUser|AuthUser|CurrentUser|UserClaims|TokenClaims|ReqData|Identity|Claims)\b`)
+	pyDependsParamRe     = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?::[^,=)]*)?=[ \t]*Depends[ \t]*\([^)]*(?:current_user|auth|principal|user|caller|session|token|identity)[^)]*\)`)
+	localVarAssignRe     = regexp.MustCompile(`^[ \t]*(?:(?:final|const|let|var|val|mut)[ \t]+)*(?:[A-Za-z_][A-Za-z0-9_<>?.,\[\] \t]*[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)(?:[ \t]*,[ \t]*[A-Za-z_][A-Za-z0-9_]*)?[ \t]*:?=[ \t]*(.+)$`)
+	identWordRe          = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
+	binaryCompareRe      = regexp.MustCompile(`([^;{}()\n,&|]+?)\s*(===|!==|==|!=)\s*([^;{}()\n,&|]+)`)
+	equalityMethodRe     = regexp.MustCompile(`([A-Za-z_$][A-Za-z0-9_$.()]*)\s*\.\s*(?:equals|equalsIgnoreCase|compareTo|contains|includes|has|isEqualTo|isNotEqualTo)\s*\(`)
+	staticEqualityRe     = regexp.MustCompile(`\b(?:Objects\.equals|strings\.EqualFold|subtle\.ConstantTimeCompare)\s*\(`)
+	membershipOpRe       = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_.]*)\s+(?:not\s+)?in\s+([A-Za-z_][A-Za-z0-9_.()]*)`)
+	principalAuthzCall   = regexp.MustCompile(`([A-Za-z_$][A-Za-z0-9_$.]*)\s*\.\s*(?:isAdmin|isStaff|hasRole|hasAnyRole|hasAuthority|hasPermission|owns|canAccess|canEdit|canView|canManage|isOwner)\s*\(`)
+	sqlUpdateAuditRe     = regexp.MustCompile(`(?i)\bUPDATE\s+\w+\s+SET\b[^;]*\b(?:updated_by|modified_by|last_modified_by|created_by|deleted_by)\s*=`)
+	sqlWhereOwnerRe      = regexp.MustCompile(`(?i)\bWHERE\b[^;'"` + "`" + `\n]*\b(?:user_id|owner_id|tenant_id|account_id|org_id|customer_id|client_id|created_by)\s*=`)
+	principalQuickHintRe = regexp.MustCompile(`(?i)\b(?:UserDetails|Claims|Depends|principal|caller|actor_?user|auth_?user|current_?user|session_?user|logged_?in_?user)\b`)
 )
 
 var nonPrincipalVarNames = map[string]bool{
@@ -90,6 +91,9 @@ func hasPrincipalOrOwnershipCheck(code string) bool {
 	}
 	if explicitOwnershipCallRe.MatchString(nonLog) {
 		return true
+	}
+	if !principalBindingRe.MatchString(nonLog) && !principalQuickHintRe.MatchString(nonLog) {
+		return false
 	}
 
 	cleaned := stripAuditFieldWrites(nonLog)
@@ -289,7 +293,7 @@ func collectPrincipalVars(sig, body string) map[string]bool {
 			if closeEnd := scanBalancedCallEnd(sig, open); closeEnd > open+1 {
 				paramList := sig[open+1 : closeEnd-1]
 				for _, part := range strings.Split(paramList, ",") {
-					for _, w := range regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`).FindAllString(part, -1) {
+					for _, w := range identWordRe.FindAllString(part, -1) {
 						if principalParamName.MatchString(w) {
 							addVar(w)
 						}
@@ -636,15 +640,15 @@ func isReferenceDataWithoutOwner(idx *calleeIndex, rt Route, params []string, ha
 		return false
 	}
 
-	// Search service source files for the entity definition and check whether it
-	// declares any owner-like field.
+	// Search pre-indexed service entity definitions in O(1) and check whether
+	// the entity declares any owner-like field.
 	if idx != nil {
 		lang := langForRoute(rt.Framework, rt.File)
 		svcRoot := idx.serviceRootFor(rt)
-		files := idx.filesForService(svcRoot, lang)
+		sidx := idx.serviceIndexFor(svcRoot, lang)
 		foundDef := false
 		for _, cand := range refCandidates {
-			body, ok := idx.findEntityDefinitionBody(lang, files, cand)
+			body, ok := idx.findEntityDefinitionBody(sidx, lang, cand)
 			if !ok {
 				continue
 			}
@@ -741,55 +745,33 @@ func extractLoadedEntityNames(rt Route, handlerBody, calleeBody string) []string
 	return out
 }
 
-func (idx *calleeIndex) findEntityDefinitionBody(lang string, files []string, entityName string) (string, bool) {
+func (idx *calleeIndex) findEntityDefinitionBody(sidx *serviceDeclIndex, lang, entityName string) (string, bool) {
+	if sidx == nil {
+		return "", false
+	}
 	targetNorm := normalizeHint(entityName)
 	singularNorm := strings.TrimSuffix(targetNorm, "s")
 	if strings.HasSuffix(targetNorm, "ies") && len(targetNorm) > 3 {
 		singularNorm = targetNorm[:len(targetNorm)-3] + "y"
 	}
-
-	var typeDeclRe *regexp.Regexp
-	switch lang {
-	case "java":
-		typeDeclRe = regexp.MustCompile(`(?m)\b(?:class|record|interface)\s+([A-Za-z_][A-Za-z0-9_]*)\b`)
-	case "go":
-		typeDeclRe = regexp.MustCompile(`(?m)\btype\s+([A-Za-z_][A-Za-z0-9_]*)\s+struct\b`)
-	case "js":
-		typeDeclRe = regexp.MustCompile(`(?m)\b(?:class|interface|type)\s+([A-Za-z_][A-Za-z0-9_]*)\b`)
-	case "python":
-		typeDeclRe = regexp.MustCompile(`(?m)^class\s+([A-Za-z_][A-Za-z0-9_]*)\b`)
-	case "rust":
-		typeDeclRe = regexp.MustCompile(`(?m)\bstruct\s+([A-Za-z_][A-Za-z0-9_]*)\b`)
-	default:
-		return "", false
+	slots := sidx.entitiesByNorm[targetNorm]
+	if len(slots) == 0 && singularNorm != targetNorm {
+		slots = sidx.entitiesByNorm[singularNorm]
 	}
-
-	for _, rel := range files {
-		src, ok := idx.readFile(rel)
+	for _, slot := range slots {
+		src, ok := idx.readFile(slot.file)
 		if !ok {
 			continue
 		}
-		// Skip controllers/services/repositories when looking for the entity model.
-		baseLower := strings.ToLower(filepath.Base(rel))
-		if strings.Contains(baseLower, "controller") || strings.Contains(baseLower, "service") || strings.Contains(baseLower, "repository") {
-			continue
-		}
-		for _, m := range typeDeclRe.FindAllSubmatchIndex(src, -1) {
-			name := string(src[m[2]:m[3]])
-			norm := normalizeHint(name)
-			if norm != targetNorm && norm != singularNorm {
-				continue
-			}
-			if lang == "python" {
-				startLine := lineNumberAt(src, m[0])
-				if body, _, ok := extractPythonDefFromLine(src, startLine); ok {
-					return body, true
-				}
-				continue
-			}
-			if body, _, ok := extractBalancedBlock(src, m[0], m[0]); ok {
+		if lang == "python" {
+			startLine := lineNumberAt(src, slot.offset)
+			if body, _, ok := extractPythonDefFromLine(src, startLine); ok {
 				return body, true
 			}
+			continue
+		}
+		if body, _, ok := extractBalancedBlock(src, slot.offset, slot.offset); ok {
+			return body, true
 		}
 	}
 	return "", false

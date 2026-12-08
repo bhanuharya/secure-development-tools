@@ -15,7 +15,8 @@
   under `admin`, `back-office`, `backoffice`, or `internal` prefixes protected by a role or staff gate are
   reported at low confidence. Repositories with checked-in OpenAPI 3.x or Swagger 2.0 specs match routes
   across all specs in the service (including subfolders and generated specs, excluding `.openapi-generator`
-  metadata and `endpoints-openapi.json`), strip server URL and `basePath` prefixes, emit a single summary
+  metadata and `endpoints-openapi.json`), strip server URL, `basePath`, standard API/version (`/api/v1`), and
+  shared service prefixes so gateway-relative specs match app-prefixed code routes, emit a single summary
   finding per service ("N of M routes are documented") when less than half of routes are documented, and use
   low severity for authenticated or role-protected undocumented routes (medium for public ones).
 - Dependencies (offline lockfile graphs & Go call-graph reachability): reachability analysis now builds

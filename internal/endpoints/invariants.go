@@ -249,7 +249,7 @@ func (ri RouteInvariant) violations(absRoot string, idx *calleeIndex, rt Route, 
 		if len(objectPathParams(rt.Path)) > 0 {
 			if absRoot == "" {
 				reasons = append(reasons, "could not check caller, owner, or tenant identity: source root unavailable")
-			} else if body, handlerFile, endLine, ok := extractHandlerBodyWithFile(absRoot, rt); !ok || strings.TrimSpace(body) == "" {
+			} else if body, handlerFile, endLine, ok := extractHandlerBodyWithIndex(idx, absRoot, rt); !ok || strings.TrimSpace(body) == "" {
 				handlerName := strings.TrimSpace(rt.Handler)
 				if handlerName == "" {
 					handlerName = rt.File

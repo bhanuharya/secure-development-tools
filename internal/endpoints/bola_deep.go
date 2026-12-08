@@ -269,20 +269,64 @@ func langForRoute(framework, file string) string {
 	}
 }
 
-// calleeIndex caches per-service source file listings and file contents during
-// a single AnalyzeWithRoot / EvaluateInvariants run so 1-hop callee lookup does
-// not repeatedly walk the filesystem.
+// calleeIndex caches per-service source file listings, file contents,
+// pre-indexed function/method declarations, entity definitions, and caller
+// receiver hints during a single AnalyzeWithRoot / EvaluateInvariants run.
 type calleeIndex struct {
-	absRoot  string
-	files    map[string][]byte   // relSlash -> bytes
-	svcFiles map[string][]string // "svcRoot|lang" -> sorted relSlash files
+	absRoot      string
+	files        map[string][]byte            // relSlash -> bytes
+	svcFiles     map[string][]string          // "svcRoot|lang" -> sorted relSlash files
+	svcDecls     map[string]*serviceDeclIndex // "svcRoot|lang" -> pre-indexed declarations & entities
+	svcRootCache map[string]string            // "svc|fileDir" -> resolved service root
+	callerHints  map[string]*callerHintTable  // "lang|relSlash" -> cached receiver/import hints
+	defCache     map[declSlotKey]*calleeDef   // lazy cached extracted callee definitions
+	bodyEval     map[declSlotKey]calleeEval   // memoized principal/sink evaluation per callee
+}
+
+type declSlotKey struct {
+	file   string
+	offset int
+}
+
+type declSlot struct {
+	file      string
+	offset    int
+	startLine int
+	hints     []string
+}
+
+type entitySlot struct {
+	file   string
+	offset int
+}
+
+type calleeEval struct {
+	hasPrincipal bool
+	directSink   string
+}
+
+type serviceDeclIndex struct {
+	declsByName    map[string][]declSlot
+	fileDecls      map[string]map[string][]declSlot
+	fileHints      map[string][]string
+	entitiesByNorm map[string][]entitySlot
+}
+
+type callerHintTable struct {
+	byRecv map[string][]string
+	byFunc map[string][]string
 }
 
 func newCalleeIndex(absRoot string) *calleeIndex {
 	return &calleeIndex{
-		absRoot:  absRoot,
-		files:    map[string][]byte{},
-		svcFiles: map[string][]string{},
+		absRoot:      absRoot,
+		files:        map[string][]byte{},
+		svcFiles:     map[string][]string{},
+		svcDecls:     map[string]*serviceDeclIndex{},
+		svcRootCache: map[string]string{},
+		callerHints:  map[string]*callerHintTable{},
+		defCache:     map[declSlotKey]*calleeDef{},
+		bodyEval:     map[declSlotKey]calleeEval{},
 	}
 }
 
@@ -306,26 +350,40 @@ const (
 
 func (idx *calleeIndex) serviceRootFor(rt Route) string {
 	svc := strings.TrimSpace(rt.Service)
+	dir := filepath.ToSlash(filepath.Dir(filepath.FromSlash(rt.File)))
+	cacheKey := svc + "|" + dir
+	if cached, ok := idx.svcRootCache[cacheKey]; ok {
+		return cached
+	}
+	res := "."
 	if svc != "" && svc != "." {
 		cand := filepath.ToSlash(filepath.Clean(svc))
 		if !strings.HasPrefix(cand, "..") {
 			if info, err := os.Stat(filepath.Join(idx.absRoot, filepath.FromSlash(cand))); err == nil && info.IsDir() {
 				if rt.File == cand || strings.HasPrefix(rt.File, cand+"/") {
-					return cand
+					res = cand
 				}
 			}
 		}
 	}
-	// Walk upward from rt.File looking for a language project manifest.
-	dir := filepath.ToSlash(filepath.Dir(filepath.FromSlash(rt.File)))
-	for cur := dir; cur != "" && cur != "."; cur = filepath.ToSlash(filepath.Dir(filepath.FromSlash(cur))) {
-		for _, marker := range []string{"pom.xml", "build.gradle", "build.gradle.kts", "go.mod", "package.json", "Cargo.toml", "pyproject.toml"} {
-			if _, err := os.Stat(filepath.Join(idx.absRoot, filepath.FromSlash(cur), marker)); err == nil {
-				return cur
+	if res == "." {
+		// Walk upward from rt.File looking for a language project manifest.
+		for cur := dir; cur != "" && cur != "."; cur = filepath.ToSlash(filepath.Dir(filepath.FromSlash(cur))) {
+			found := false
+			for _, marker := range []string{"pom.xml", "build.gradle", "build.gradle.kts", "go.mod", "package.json", "Cargo.toml", "pyproject.toml"} {
+				if _, err := os.Stat(filepath.Join(idx.absRoot, filepath.FromSlash(cur), marker)); err == nil {
+					res = cur
+					found = true
+					break
+				}
+			}
+			if found {
+				break
 			}
 		}
 	}
-	return "."
+	idx.svcRootCache[cacheKey] = res
+	return res
 }
 
 func (idx *calleeIndex) filesForService(svcRoot, lang string) []string {
@@ -654,9 +712,9 @@ func isPrecededByDeclOrNew(content string, pos int) bool {
 //
 // Soundness rules:
 //   - If ANY unambiguously resolved 1-hop callee performs a principal or
-//     ownership check, returns ("", true) so the route is treated as bound.
+//     ownership check, returns ("", "", true) so the route is treated as bound.
 //   - Otherwise, if an unambiguously resolved 1-hop callee invoked with
-//     arguments performs direct data access, returns ("<callee> -> <sink>", false).
+//     arguments performs direct data access, returns ("<callee> -> <sink>", calleeBody, false).
 //   - Ambiguous (>1 match) or unresolved callees stay silent.
 func resolveOneHopCallee(idx *calleeIndex, rt Route, handlerFile, handlerBody string, handlerEndLine int) (access string, accessBody string, calleeHasPrincipal bool) {
 	if idx == nil || strings.TrimSpace(handlerBody) == "" {
@@ -672,23 +730,23 @@ func resolveOneHopCallee(idx *calleeIndex, rt Route, handlerFile, handlerBody st
 	}
 	handlerSrc, _ := idx.readFile(handlerFile)
 	svcRoot := idx.serviceRootFor(rt)
-	svcFiles := idx.filesForService(svcRoot, lang)
+	sidx := idx.serviceIndexFor(svcRoot, lang)
+	callerHints := idx.callerHintTableFor(lang, handlerFile, handlerSrc)
 
 	firstAccess := ""
 	firstBody := ""
 	for _, call := range calls {
-		calleeBody, ok := idx.resolveUniqueCallee(lang, rt, handlerFile, handlerSrc, handlerBody, handlerEndLine, svcFiles, call)
-		if !ok || strings.TrimSpace(calleeBody) == "" {
+		def, ok := idx.resolveUniqueCallee(lang, rt, handlerFile, handlerSrc, handlerBody, handlerEndLine, sidx, callerHints, call)
+		if !ok || def == nil || strings.TrimSpace(def.body) == "" {
 			continue
 		}
-		if hasPrincipalOrOwnershipCheck(calleeBody) {
+		ev := idx.evalCallee(def)
+		if ev.hasPrincipal {
 			return "", "", true
 		}
-		if firstAccess == "" && call.hasArgs {
-			if sink := findDirectDataAccess(calleeBody); sink != "" {
-				firstAccess = call.label + " -> " + sink
-				firstBody = calleeBody
-			}
+		if firstAccess == "" && call.hasArgs && ev.directSink != "" {
+			firstAccess = call.label + " -> " + ev.directSink
+			firstBody = def.body
 		}
 	}
 	return firstAccess, firstBody, false
@@ -696,9 +754,332 @@ func resolveOneHopCallee(idx *calleeIndex, rt Route, handlerFile, handlerBody st
 
 type calleeDef struct {
 	file      string
+	offset    int
 	startLine int
 	body      string
 	hints     []string // normalized class/struct/implements/file stem names
+}
+
+func (idx *calleeIndex) evalCallee(def *calleeDef) calleeEval {
+	key := declSlotKey{file: def.file, offset: def.offset}
+	if ev, ok := idx.bodyEval[key]; ok {
+		return ev
+	}
+	ev := calleeEval{
+		hasPrincipal: hasPrincipalOrOwnershipCheck(def.body),
+	}
+	if !ev.hasPrincipal {
+		ev.directSink = findDirectDataAccess(def.body)
+	}
+	idx.bodyEval[key] = ev
+	return ev
+}
+
+var (
+	// Single-line per-language declaration regexes (using [ \t], never \s across
+	// newlines) so each file in a service is scanned once in linear time.
+	javaMethodDeclAllRe = regexp.MustCompile(`(?m)^[ \t]*(?:(?:public|protected|private|static|final|synchronized|default|abstract|native)[ \t]+)*(?:<[^>\n]+>[ \t]+)?[A-Za-z_][A-Za-z0-9_<>?.,\[\] \t]*[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*\(`)
+	goFuncDeclAllRe     = regexp.MustCompile(`(?m)^func[ \t]+(?:\([^)\n]*\)[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*\(`)
+	jsFuncDeclAllRe     = regexp.MustCompile(
+		`(?m)^[ \t]*(?:` +
+			`(?:export[ \t]+(?:default[ \t]+)?)?(?:async[ \t]+)?function[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)[ \t]*(?:<[^>\n]*>)?[ \t]*\(` +
+			`|(?:export[ \t]+)?(?:const|let|var)[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)[ \t]*(?::[^=\n]+)?=[ \t]*(?:async[ \t]+)?(?:\([^)\n]*\)|[A-Za-z_$][\w$]*)[ \t]*=>` +
+			`|(?:(?:public|private|protected|static|readonly|override)[ \t]+)*(?:async[ \t]+)?([A-Za-z_$][A-Za-z0-9_$]*)[ \t]*(?:<[^>\n]*>)?[ \t]*\([^;\n]*\)[ \t]*(?::[ \t]*[^{\n;]+)?\{` +
+			`)`,
+	)
+	pyDefDeclAllRe  = regexp.MustCompile(`(?m)^[ \t]*(?:async[ \t]+)?def[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*\(`)
+	rustFnDeclAllRe = regexp.MustCompile(`(?m)^[ \t]*(?:pub(?:\([^)\n]*\))?[ \t]+)?(?:async[ \t]+)?fn[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?:<[^>\n]*>)?[ \t]*\(`)
+
+	javaClassHeaderRe = regexp.MustCompile(`(?m)\bclass[ \t]+([A-Za-z_][A-Za-z0-9_]*)(?:<[^>\n]+>)?(?:[ \t]+extends[ \t]+([A-Za-z_][A-Za-z0-9_]*))?(?:[ \t]+implements[ \t]+([A-Za-z0-9_, \t<>]+))?`)
+	tsClassHeaderRe   = regexp.MustCompile(`(?m)\bclass[ \t]+([A-Za-z_][A-Za-z0-9_]*)(?:<[^>\n]+>)?(?:[ \t]+extends[ \t]+([A-Za-z_][A-Za-z0-9_]*))?(?:[ \t]+implements[ \t]+([A-Za-z0-9_, \t<>]+))?`)
+	pyClassHeaderRe   = regexp.MustCompile(`(?m)^class[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b`)
+	goRecvTypeRe      = regexp.MustCompile(`^func[ \t]*\([ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]+\*?([A-Za-z_][A-Za-z0-9_]*)[ \t]*\)`)
+	rustImplHeaderRe  = regexp.MustCompile(`(?m)\bimpl(?:<[^>\n]+>)?[ \t]+(?:[A-Za-z0-9_:]+[ \t]+for[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)`)
+
+	entityDeclJavaRe   = regexp.MustCompile(`(?m)\b(?:class|record|interface)[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b`)
+	entityDeclGoRe     = regexp.MustCompile(`(?m)\btype[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+struct\b`)
+	entityDeclJSRe     = regexp.MustCompile(`(?m)\b(?:class|interface|type)[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b`)
+	entityDeclPythonRe = regexp.MustCompile(`(?m)^class[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b`)
+	entityDeclRustRe   = regexp.MustCompile(`(?m)\bstruct[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b`)
+
+	// File-level caller receiver/import hint regexes (run once per caller file).
+	callerJavaFieldRe    = regexp.MustCompile(`\b([A-Z][A-Za-z0-9_]*)(?:<[^>\n]+>)?[ \t]+([a-z_][A-Za-z0-9_]*)\b`)
+	callerTSTypeRe       = regexp.MustCompile(`\b([A-Za-z_$][A-Za-z0-9_$]*)[ \t]*:[ \t]*([A-Z][A-Za-z0-9_]*)`)
+	callerJSImportRe     = regexp.MustCompile(`(?m)^[ \t]*import[ \t]+(?:\*[ \t]+as[ \t]+([A-Za-z_$][\w$]*)|([A-Za-z_$][\w$]*)|\{([^}\n]+)\})[ \t]+from[ \t]+['"]([^'"]+)['"]`)
+	callerJSRequireRe    = regexp.MustCompile(`(?m)^[ \t]*(?:const|let|var)[ \t]+(?:([A-Za-z_$][\w$]*)|\{([^}\n]+)\})[ \t]*=[ \t]*require[ \t]*\([ \t]*['"]([^'"]+)['"][ \t]*\)`)
+	callerGoFieldRe      = regexp.MustCompile(`(?m)\b([A-Za-z_][A-Za-z0-9_]*)[ \t]+\*?(?:[a-z0-9_]+\.)?([A-Z][A-Za-z0-9_]*)`)
+	callerGoMethodRecvRe = regexp.MustCompile(`(?m)^func[ \t]*\([ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]+\*?([A-Z][A-Za-z0-9_]*)[ \t]*\)`)
+	callerPyImportAsRe   = regexp.MustCompile(`(?m)^[ \t]*import[ \t]+([A-Za-z0-9_.]+)[ \t]+as[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b`)
+	callerPyFromImportRe = regexp.MustCompile(`(?m)^[ \t]*from[ \t]+([A-Za-z0-9_.]+)[ \t]+import[ \t]+([^#\n]+)`)
+)
+
+var nonDeclMethodNames = map[string]bool{
+	"if": true, "for": true, "while": true, "switch": true, "catch": true,
+	"return": true, "throw": true, "new": true, "super": true, "this": true,
+	"synchronized": true, "assert": true, "else": true, "constructor": true,
+}
+
+func (idx *calleeIndex) serviceIndexFor(svcRoot, lang string) *serviceDeclIndex {
+	key := svcRoot + "|" + lang
+	if cached, ok := idx.svcDecls[key]; ok {
+		return cached
+	}
+	sidx := &serviceDeclIndex{
+		declsByName:    map[string][]declSlot{},
+		fileDecls:      map[string]map[string][]declSlot{},
+		fileHints:      map[string][]string{},
+		entitiesByNorm: map[string][]entitySlot{},
+	}
+	files := idx.filesForService(svcRoot, lang)
+	for _, rel := range files {
+		src, ok := idx.readFile(rel)
+		if !ok || len(src) == 0 {
+			continue
+		}
+		idx.indexFileInto(sidx, lang, rel, src)
+	}
+	idx.svcDecls[key] = sidx
+	return sidx
+}
+
+func (idx *calleeIndex) indexFileInto(sidx *serviceDeclIndex, lang, rel string, src []byte) {
+	if _, already := sidx.fileDecls[rel]; already {
+		return
+	}
+	hints := collectFileHints(lang, rel, src)
+	sidx.fileHints[rel] = hints
+	perFile := map[string][]declSlot{}
+	sidx.fileDecls[rel] = perFile
+
+	var declRe *regexp.Regexp
+	switch lang {
+	case "java":
+		declRe = javaMethodDeclAllRe
+	case "go":
+		declRe = goFuncDeclAllRe
+	case "js":
+		declRe = jsFuncDeclAllRe
+	case "python":
+		declRe = pyDefDeclAllRe
+	case "rust":
+		declRe = rustFnDeclAllRe
+	}
+	if declRe != nil {
+		locs := declRe.FindAllSubmatchIndex(src, -1)
+		curOffset := 0
+		curLine := 1
+		for _, loc := range locs {
+			start := loc[0]
+			name := ""
+			for g := 2; g+1 < len(loc); g += 2 {
+				if loc[g] >= 0 && loc[g+1] > loc[g] {
+					name = string(src[loc[g]:loc[g+1]])
+					break
+				}
+			}
+			if name == "" || nonDeclMethodNames[name] {
+				continue
+			}
+			if lang == "java" {
+				if !isConcreteJavaMethodDecl(src, start, loc[1]-1) {
+					continue
+				}
+			}
+			// Advance line counter monotonically instead of rescanning from byte 0.
+			for curOffset < start {
+				if src[curOffset] == '\n' {
+					curLine++
+				}
+				curOffset++
+			}
+			slotHints := hints
+			if lang == "go" {
+				lineEnd := start
+				for lineEnd < len(src) && src[lineEnd] != '\n' {
+					lineEnd++
+				}
+				if m := goRecvTypeRe.FindSubmatch(src[start:lineEnd]); len(m) > 1 {
+					slotHints = appendUniqueHint(append([]string{}, hints...), normalizeHint(string(m[1])))
+				}
+			}
+			slot := declSlot{
+				file:      rel,
+				offset:    start,
+				startLine: curLine,
+				hints:     slotHints,
+			}
+			sidx.declsByName[name] = append(sidx.declsByName[name], slot)
+			perFile[name] = append(perFile[name], slot)
+		}
+	}
+
+	// Index entity/model definitions once per file (skipping controller/service/repository files).
+	baseLower := strings.ToLower(filepath.Base(rel))
+	if !strings.Contains(baseLower, "controller") && !strings.Contains(baseLower, "service") && !strings.Contains(baseLower, "repository") {
+		var entRe *regexp.Regexp
+		switch lang {
+		case "java":
+			entRe = entityDeclJavaRe
+		case "go":
+			entRe = entityDeclGoRe
+		case "js":
+			entRe = entityDeclJSRe
+		case "python":
+			entRe = entityDeclPythonRe
+		case "rust":
+			entRe = entityDeclRustRe
+		}
+		if entRe != nil {
+			for _, m := range entRe.FindAllSubmatchIndex(src, -1) {
+				norm := normalizeHint(string(src[m[2]:m[3]]))
+				if norm != "" {
+					sidx.entitiesByNorm[norm] = append(sidx.entitiesByNorm[norm], entitySlot{file: rel, offset: m[0]})
+				}
+			}
+		}
+	}
+}
+
+// isConcreteJavaMethodDecl filters out statement lines (`return foo(`, `throw new`)
+// and abstract/interface method signatures ending in `;` before `{`.
+func isConcreteJavaMethodDecl(src []byte, lineStart, openParen int) bool {
+	i := lineStart
+	for i < openParen && (src[i] == ' ' || src[i] == '\t') {
+		i++
+	}
+	if i >= openParen {
+		return false
+	}
+	wStart := i
+	for i < openParen && ((src[i] >= 'a' && src[i] <= 'z') || (src[i] >= 'A' && src[i] <= 'Z') || src[i] == '_') {
+		i++
+	}
+	switch string(src[wStart:i]) {
+	case "return", "throw", "new", "else", "case", "yield", "package", "import", "if", "for", "while", "switch", "catch":
+		return false
+	}
+	// Find matching `)` of parameter list and verify `{` appears before `;`.
+	depth := 0
+	quote := byte(0)
+	afterParen := -1
+	for j := openParen; j < len(src); j++ {
+		c := src[j]
+		if quote != 0 {
+			if c == '\\' {
+				j++
+			} else if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				afterParen = j + 1
+			}
+		}
+		if afterParen >= 0 {
+			break
+		}
+	}
+	if afterParen < 0 {
+		return false
+	}
+	limit := afterParen + 240
+	if limit > len(src) {
+		limit = len(src)
+	}
+	for j := afterParen; j < limit; j++ {
+		c := src[j]
+		if c == '{' {
+			return true
+		}
+		if c == ';' {
+			return false
+		}
+	}
+	return false
+}
+
+func (idx *calleeIndex) materializeSlot(lang string, slot declSlot) (*calleeDef, bool) {
+	key := declSlotKey{file: slot.file, offset: slot.offset}
+	if cached, ok := idx.defCache[key]; ok {
+		return cached, cached != nil
+	}
+	src, ok := idx.readFile(slot.file)
+	if !ok {
+		idx.defCache[key] = nil
+		return nil, false
+	}
+	var body string
+	switch lang {
+	case "python":
+		body, _, ok = extractPythonDefFromLine(src, slot.startLine)
+	case "rust":
+		body, _, ok = extractRustBalancedBlock(src, slot.offset, slot.offset)
+	default:
+		body, _, ok = extractBalancedBlock(src, slot.offset, slot.offset)
+	}
+	if !ok || strings.TrimSpace(body) == "" {
+		idx.defCache[key] = nil
+		return nil, false
+	}
+	def := &calleeDef{
+		file:      slot.file,
+		offset:    slot.offset,
+		startLine: slot.startLine,
+		body:      body,
+		hints:     slot.hints,
+	}
+	idx.defCache[key] = def
+	return def, true
+}
+
+func isHandlerSelfSlot(slot declSlot, rt Route, handlerFile string, handlerEndLine int) bool {
+	if slot.file != handlerFile || slot.file != rt.File {
+		return false
+	}
+	if slot.startLine == rt.Line || (handlerEndLine > 0 && slot.startLine >= rt.Line && slot.startLine <= handlerEndLine) {
+		return true
+	}
+	if slot.startLine > rt.Line && slot.startLine <= rt.Line+6 {
+		return true
+	}
+	return false
+}
+
+func (idx *calleeIndex) filterSlots(slots []declSlot, rt Route, handlerFile string, handlerEndLine int) []declSlot {
+	if len(slots) == 0 {
+		return nil
+	}
+	var out []declSlot
+	for _, s := range slots {
+		if isHandlerSelfSlot(s, rt, handlerFile, handlerEndLine) {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func (idx *calleeIndex) materializeUnique(lang string, slots []declSlot, handlerBody string) (*calleeDef, bool) {
+	var matched *calleeDef
+	for _, slot := range slots {
+		def, ok := idx.materializeSlot(lang, slot)
+		if !ok || def.body == handlerBody {
+			continue
+		}
+		if matched != nil {
+			return nil, false // ambiguous (>1 concrete match)
+		}
+		matched = def
+	}
+	return matched, matched != nil
 }
 
 func (idx *calleeIndex) resolveUniqueCallee(
@@ -708,49 +1089,39 @@ func (idx *calleeIndex) resolveUniqueCallee(
 	handlerSrc []byte,
 	handlerBody string,
 	handlerEndLine int,
-	svcFiles []string,
+	sidx *serviceDeclIndex,
+	callerHints *callerHintTable,
 	call candidateCall,
-) (string, bool) {
-	declRe := calleeDeclRegex(lang, call.name)
-	if declRe == nil {
-		return "", false
+) (*calleeDef, bool) {
+	// Ensure handlerFile is indexed even if it was outside maxCalleeIndexFiles.
+	if _, ok := sidx.fileDecls[handlerFile]; !ok && len(handlerSrc) > 0 {
+		idx.indexFileInto(sidx, lang, handlerFile, handlerSrc)
 	}
 
 	// Self/this calls only resolve within the handler's own file.
 	if call.isSelf {
-		defs := idx.findDefsInFile(lang, handlerFile, handlerSrc, declRe, rt, handlerFile, handlerBody, handlerEndLine)
-		if len(defs) == 1 {
-			return defs[0].body, true
+		sameFile := idx.filterSlots(sidx.fileDecls[handlerFile][call.name], rt, handlerFile, handlerEndLine)
+		if len(sameFile) == 0 {
+			return nil, false
 		}
-		return "", false
+		return idx.materializeUnique(lang, sameFile, handlerBody)
 	}
-
-	// Build receiver/import hints from the caller's file.
-	hints := extractCallerReceiverHints(lang, handlerSrc, call)
 
 	// Bare call with no receiver: check same file first, then same package / imports.
 	if call.receiver == "" {
-		if defs := idx.findDefsInFile(lang, handlerFile, handlerSrc, declRe, rt, handlerFile, handlerBody, handlerEndLine); len(defs) == 1 {
-			return defs[0].body, true
-		} else if len(defs) > 1 {
-			return "", false
+		sameFile := idx.filterSlots(sidx.fileDecls[handlerFile][call.name], rt, handlerFile, handlerEndLine)
+		if len(sameFile) == 1 {
+			if def, ok := idx.materializeUnique(lang, sameFile, handlerBody); ok {
+				return def, true
+			}
+		} else if len(sameFile) > 1 {
+			return nil, false
 		}
 	}
 
-	var allMatches []calleeDef
-	for _, rel := range svcFiles {
-		src, ok := idx.readFile(rel)
-		if !ok {
-			continue
-		}
-		if !declRe.Match(src) {
-			continue
-		}
-		defs := idx.findDefsInFile(lang, rel, src, declRe, rt, handlerFile, handlerBody, handlerEndLine)
-		allMatches = append(allMatches, defs...)
-	}
-	if len(allMatches) == 0 {
-		return "", false
+	allSlots := idx.filterSlots(sidx.declsByName[call.name], rt, handlerFile, handlerEndLine)
+	if len(allSlots) == 0 {
+		return nil, false
 	}
 
 	// Filter by Rust module path when explicit (`order_service::get_order` or `use ...::get_order`).
@@ -762,149 +1133,192 @@ func (idx *calleeIndex) resolveUniqueCallee(
 			}
 		}
 		if modSuffix != "" {
-			var modMatches []calleeDef
-			for _, d := range allMatches {
-				if rustFileMatchesModule(d.file, modSuffix) {
-					modMatches = append(modMatches, d)
+			var modMatches []declSlot
+			for _, s := range allSlots {
+				if rustFileMatchesModule(s.file, modSuffix) {
+					modMatches = append(modMatches, s)
 				}
 			}
 			if len(modMatches) == 1 {
-				return modMatches[0].body, true
+				return idx.materializeUnique(lang, modMatches, handlerBody)
 			}
 			if len(modMatches) > 1 {
-				return "", false
+				return nil, false
 			}
 		}
 	}
 
-	// Filter by receiver / declared-type / import hints.
+	// Build receiver/import hints from cached caller table (O(1) lookup, zero regex compiles).
+	hints := callerHints.hintsFor(call)
+
+	// Filter by receiver / declared-type / import hints BEFORE extracting any bodies.
 	if len(hints) > 0 {
-		var hinted []calleeDef
-		for _, d := range allMatches {
-			if defMatchesAnyHint(d, hints) {
-				hinted = append(hinted, d)
+		var hinted []declSlot
+		for _, s := range allSlots {
+			if slotMatchesAnyHint(s.hints, hints) {
+				hinted = append(hinted, s)
 			}
 		}
 		if len(hinted) == 1 {
-			return hinted[0].body, true
+			return idx.materializeUnique(lang, hinted, handlerBody)
 		}
 		if len(hinted) > 1 {
-			return "", false
+			return nil, false
 		}
 		// If a receiver was explicitly specified (e.g. `orderService.getOrder`)
 		// and NO candidate matched any hint (receiver name or declared type),
 		// do NOT fall back to an unrelated class with the same method name.
 		if call.receiver != "" {
-			return "", false
+			return nil, false
 		}
 	}
 
 	// Bare call in Go: prefer sibling files in the same package directory.
 	if call.receiver == "" && lang == "go" {
 		pkgDir := filepath.ToSlash(filepath.Dir(filepath.FromSlash(handlerFile)))
-		var pkgMatches []calleeDef
-		for _, d := range allMatches {
-			if filepath.ToSlash(filepath.Dir(filepath.FromSlash(d.file))) == pkgDir {
-				pkgMatches = append(pkgMatches, d)
+		var pkgMatches []declSlot
+		for _, s := range allSlots {
+			if filepath.ToSlash(filepath.Dir(filepath.FromSlash(s.file))) == pkgDir {
+				pkgMatches = append(pkgMatches, s)
 			}
 		}
 		if len(pkgMatches) == 1 {
-			return pkgMatches[0].body, true
+			return idx.materializeUnique(lang, pkgMatches, handlerBody)
 		}
 		if len(pkgMatches) > 1 {
-			return "", false
+			return nil, false
 		}
 	}
 
 	// Bare call with a single unique definition in the service.
-	if call.receiver == "" && len(allMatches) == 1 {
-		return allMatches[0].body, true
+	if call.receiver == "" && len(allSlots) == 1 {
+		return idx.materializeUnique(lang, allSlots, handlerBody)
 	}
-	return "", false
+	return nil, false
 }
 
-func calleeDeclRegex(lang, name string) *regexp.Regexp {
-	q := regexp.QuoteMeta(name)
+func (t *callerHintTable) hintsFor(call candidateCall) []string {
+	var hints []string
+	if call.receiver != "" {
+		hints = appendUniqueHint(hints, normalizeHint(call.receiver))
+		if t != nil {
+			for _, h := range t.byRecv[call.receiver] {
+				hints = appendUniqueHint(hints, h)
+			}
+		}
+		return hints
+	}
+	if t != nil {
+		for _, h := range t.byFunc[call.name] {
+			hints = appendUniqueHint(hints, h)
+		}
+	}
+	return hints
+}
+
+func (idx *calleeIndex) callerHintTableFor(lang, rel string, src []byte) *callerHintTable {
+	key := lang + "|" + rel
+	if cached, ok := idx.callerHints[key]; ok {
+		return cached
+	}
+	tbl := &callerHintTable{
+		byRecv: map[string][]string{},
+		byFunc: map[string][]string{},
+	}
+	idx.callerHints[key] = tbl
+	if len(src) == 0 {
+		return tbl
+	}
+	text := string(src)
+	addRecv := func(recv, hint string) {
+		if recv == "" || hint == "" {
+			return
+		}
+		tbl.byRecv[recv] = appendUniqueHint(tbl.byRecv[recv], hint)
+	}
+	addFunc := func(fn, hint string) {
+		if fn == "" || hint == "" {
+			return
+		}
+		tbl.byFunc[fn] = appendUniqueHint(tbl.byFunc[fn], hint)
+	}
+
 	switch lang {
 	case "java":
-		return regexp.MustCompile(`(?m)^\s*(?:(?:public|protected|private|static|final|synchronized|default)\s+)*(?:<[^>\n]+>\s+)?[A-Za-z_][A-Za-z0-9_<>?.,\[\]\s]*\s+` + q + `\s*\(`)
-	case "go":
-		return regexp.MustCompile(`(?m)^func\s+(?:\([^)]*\)\s+)?` + q + `\s*\(`)
+		for _, m := range callerJavaFieldRe.FindAllStringSubmatch(text, -1) {
+			addRecv(m[2], normalizeHint(m[1]))
+		}
 	case "js":
-		return regexp.MustCompile(`(?m)^\s*(?:(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+` + q + `\s*(?:<[^>\n]*>)?\s*\(|(?:export\s+)?(?:const|let|var)\s+` + q + `\s*(?::[^=\n]+)?=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>|(?:(?:public|private|protected|static|readonly|override)\s+)*(?:async\s+)?` + q + `\s*(?:<[^>\n]*>)?\s*\([^;\n]*\)\s*(?::\s*[^{\n;]+)?\{)`)
+		for _, m := range callerTSTypeRe.FindAllStringSubmatch(text, -1) {
+			addRecv(m[1], normalizeHint(m[2]))
+		}
+		for _, m := range callerJSImportRe.FindAllStringSubmatch(text, -1) {
+			stem := normalizeImportStem(m[4])
+			if m[1] != "" {
+				addRecv(m[1], stem)
+			}
+			if m[2] != "" {
+				addRecv(m[2], stem)
+			}
+			if m[3] != "" {
+				for _, part := range strings.Split(m[3], ",") {
+					fields := strings.Fields(strings.TrimSpace(part))
+					if len(fields) == 0 {
+						continue
+					}
+					local := fields[len(fields)-1]
+					addRecv(local, stem)
+					addFunc(local, stem)
+				}
+			}
+		}
+		for _, m := range callerJSRequireRe.FindAllStringSubmatch(text, -1) {
+			stem := normalizeImportStem(m[3])
+			if m[1] != "" {
+				addRecv(m[1], stem)
+			}
+			if m[2] != "" {
+				for _, part := range strings.Split(m[2], ",") {
+					p := strings.TrimSpace(part)
+					if colon := strings.IndexByte(p, ':'); colon >= 0 {
+						p = strings.TrimSpace(p[colon+1:])
+					}
+					if p != "" {
+						addRecv(p, stem)
+						addFunc(p, stem)
+					}
+				}
+			}
+		}
+	case "go":
+		for _, m := range callerGoFieldRe.FindAllStringSubmatch(text, -1) {
+			addRecv(m[1], normalizeHint(m[2]))
+		}
+		for _, m := range callerGoMethodRecvRe.FindAllStringSubmatch(text, -1) {
+			addRecv(m[1], normalizeHint(m[2]))
+		}
 	case "python":
-		return regexp.MustCompile(`(?m)^[ \t]*(?:async\s+)?def\s+` + q + `\s*\(`)
-	case "rust":
-		return regexp.MustCompile(`(?m)^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?fn\s+` + q + `\s*(?:<[^>]*>)?\s*\(`)
-	}
-	return nil
-}
-
-var (
-	javaClassHeaderRe = regexp.MustCompile(`(?m)\bclass\s+([A-Za-z_][A-Za-z0-9_]*)(?:<[^>\n]+>)?(?:\s+extends\s+([A-Za-z_][A-Za-z0-9_]*))?(?:\s+implements\s+([A-Za-z0-9_,\s<>]+))?`)
-	tsClassHeaderRe   = regexp.MustCompile(`(?m)\bclass\s+([A-Za-z_][A-Za-z0-9_]*)(?:<[^>\n]+>)?(?:\s+extends\s+([A-Za-z_][A-Za-z0-9_]*))?(?:\s+implements\s+([A-Za-z0-9_,\s<>]+))?`)
-	pyClassHeaderRe   = regexp.MustCompile(`(?m)^class\s+([A-Za-z_][A-Za-z0-9_]*)\b`)
-	goRecvTypeRe      = regexp.MustCompile(`^func\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\s+\*?([A-Za-z_][A-Za-z0-9_]*)\s*\)`)
-	rustImplHeaderRe  = regexp.MustCompile(`(?m)\bimpl(?:<[^>\n]+>)?\s+(?:[A-Za-z0-9_:]+\s+for\s+)?([A-Za-z_][A-Za-z0-9_]*)`)
-)
-
-func (idx *calleeIndex) findDefsInFile(
-	lang, rel string,
-	src []byte,
-	declRe *regexp.Regexp,
-	rt Route,
-	handlerFile string,
-	handlerBody string,
-	handlerEndLine int,
-) []calleeDef {
-	locs := declRe.FindAllIndex(src, -1)
-	if len(locs) == 0 {
-		return nil
-	}
-	fileHints := collectFileHints(lang, rel, src)
-	var out []calleeDef
-	for _, loc := range locs {
-		startLine := lineNumberAt(src, loc[0])
-		if rel == handlerFile && rel == rt.File {
-			// Never resolve a call back to the handler itself.
-			if startLine == rt.Line || (handlerEndLine > 0 && startLine >= rt.Line && startLine <= handlerEndLine) {
-				continue
-			}
-			// Guard against decorator/annotation line slightly before def/method line.
-			if startLine > rt.Line && startLine <= rt.Line+6 {
-				continue
+		for _, m := range callerPyImportAsRe.FindAllStringSubmatch(text, -1) {
+			addRecv(m[2], normalizeImportStem(strings.ReplaceAll(m[1], ".", "/")))
+		}
+		for _, m := range callerPyFromImportRe.FindAllStringSubmatch(text, -1) {
+			modStem := normalizeImportStem(strings.ReplaceAll(m[1], ".", "/"))
+			for _, part := range strings.Split(m[2], ",") {
+				fields := strings.Fields(strings.TrimSpace(part))
+				if len(fields) == 0 {
+					continue
+				}
+				if len(fields) >= 3 && fields[1] == "as" {
+					addRecv(fields[2], normalizeHint(fields[0]))
+					addRecv(fields[2], modStem)
+				} else {
+					addRecv(fields[0], modStem)
+					addFunc(fields[0], modStem)
+				}
 			}
 		}
-		var body string
-		var ok bool
-		switch lang {
-		case "python":
-			body, _, ok = extractPythonDefFromLine(src, startLine)
-		case "rust":
-			body, _, ok = extractRustBalancedBlock(src, loc[0], loc[0])
-		default:
-			body, _, ok = extractBalancedBlock(src, loc[0], loc[0])
-		}
-		if !ok || strings.TrimSpace(body) == "" {
-			continue
-		}
-		if body == handlerBody {
-			continue
-		}
-		hints := append([]string{}, fileHints...)
-		if lang == "go" {
-			if m := goRecvTypeRe.FindStringSubmatch(body); len(m) > 1 {
-				hints = appendUniqueHint(hints, normalizeHint(m[1]))
-			}
-		}
-		out = append(out, calleeDef{
-			file:      rel,
-			startLine: startLine,
-			body:      body,
-			hints:     hints,
-		})
 	}
-	return out
+	return tbl
 }
 
 func collectFileHints(lang, rel string, src []byte) []string {
@@ -965,96 +1379,12 @@ func collectFileHints(lang, rel string, src []byte) []string {
 	return hints
 }
 
-func extractCallerReceiverHints(lang string, callerSrc []byte, call candidateCall) []string {
-	var hints []string
-	if call.receiver != "" {
-		hints = appendUniqueHint(hints, normalizeHint(call.receiver))
-	}
-	if len(callerSrc) == 0 {
-		return hints
-	}
-	text := string(callerSrc)
-	recv := call.receiver
-	qRecv := regexp.QuoteMeta(recv)
-	qName := regexp.QuoteMeta(call.name)
-
-	switch lang {
-	case "java":
-		if recv != "" {
-			// Match field or constructor parameter declaration: `OrderService orderService`
-			re := regexp.MustCompile(`\b([A-Z][A-Za-z0-9_]*)(?:<[^>\n]+>)?\s+` + qRecv + `\b`)
-			for _, m := range re.FindAllStringSubmatch(text, -1) {
-				hints = appendUniqueHint(hints, normalizeHint(m[1]))
-			}
-		}
-	case "js":
-		if recv != "" {
-			// TypeScript field/param annotation: `orderService: OrderService`
-			reType := regexp.MustCompile(`\b` + qRecv + `\s*:\s*([A-Z][A-Za-z0-9_]*)`)
-			for _, m := range reType.FindAllStringSubmatch(text, -1) {
-				hints = appendUniqueHint(hints, normalizeHint(m[1]))
-			}
-			// ES import / require of receiver
-			reImp := regexp.MustCompile(`(?m)(?:import\s+(?:\*\s+as\s+)?` + qRecv + `|import\s+\{[^}\n]*\b` + qRecv + `\b[^}\n]*\})\s+from\s+['"]([^'"]+)['"]`)
-			for _, m := range reImp.FindAllStringSubmatch(text, -1) {
-				hints = appendUniqueHint(hints, normalizeImportStem(m[1]))
-			}
-			reReq := regexp.MustCompile(`(?m)(?:const|let|var)\s+(?:` + qRecv + `|\{[^}\n]*\b` + qRecv + `\b[^}\n]*\})\s*=\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)`)
-			for _, m := range reReq.FindAllStringSubmatch(text, -1) {
-				hints = appendUniqueHint(hints, normalizeImportStem(m[1]))
-			}
-		} else {
-			// Bare imported function: `import { getOrder } from './order.service'`
-			reImp := regexp.MustCompile(`(?m)import\s+\{[^}\n]*\b` + qName + `\b[^}\n]*\}\s+from\s+['"]([^'"]+)['"]`)
-			for _, m := range reImp.FindAllStringSubmatch(text, -1) {
-				hints = appendUniqueHint(hints, normalizeImportStem(m[1]))
-			}
-			reReq := regexp.MustCompile(`(?m)(?:const|let|var)\s+\{[^}\n]*\b` + qName + `\b[^}\n]*\}\s*=\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)`)
-			for _, m := range reReq.FindAllStringSubmatch(text, -1) {
-				hints = appendUniqueHint(hints, normalizeImportStem(m[1]))
-			}
-		}
-	case "go":
-		if recv != "" {
-			// Struct field declaration: `orderSvc *OrderService` or `orderSvc service.OrderService`
-			reField := regexp.MustCompile(`(?m)\b` + qRecv + `\s+\*?(?:[a-z0-9_]+\.)?([A-Z][A-Za-z0-9_]*)`)
-			for _, m := range reField.FindAllStringSubmatch(text, -1) {
-				hints = appendUniqueHint(hints, normalizeHint(m[1]))
-			}
-			// Method receiver declaration: `func (h *OrderHandler) GetOrder(...)`
-			reMethodRecv := regexp.MustCompile(`(?m)^func\s*\(\s*` + qRecv + `\s+\*?([A-Z][A-Za-z0-9_]*)\s*\)`)
-			for _, m := range reMethodRecv.FindAllStringSubmatch(text, -1) {
-				hints = appendUniqueHint(hints, normalizeHint(m[1]))
-			}
-		}
-	case "python":
-		if recv != "" {
-			// `import services.order_service as svc` or `from services import order_service as svc`
-			reAs := regexp.MustCompile(`(?m)^\s*import\s+([A-Za-z0-9_.]+)\s+as\s+` + qRecv + `\b`)
-			for _, m := range reAs.FindAllStringSubmatch(text, -1) {
-				hints = appendUniqueHint(hints, normalizeImportStem(strings.ReplaceAll(m[1], ".", "/")))
-			}
-			reFromAs := regexp.MustCompile(`(?m)^\s*from\s+[A-Za-z0-9_.]+\s+import\s+[^#\n]*\b([A-Za-z0-9_]+)\s+as\s+` + qRecv + `\b`)
-			for _, m := range reFromAs.FindAllStringSubmatch(text, -1) {
-				hints = appendUniqueHint(hints, normalizeHint(m[1]))
-			}
-		} else {
-			// `from order_service import get_order`
-			reFrom := regexp.MustCompile(`(?m)^\s*from\s+([A-Za-z0-9_.]+)\s+import\s+[^#\n]*\b` + qName + `\b`)
-			for _, m := range reFrom.FindAllStringSubmatch(text, -1) {
-				hints = appendUniqueHint(hints, normalizeImportStem(strings.ReplaceAll(m[1], ".", "/")))
-			}
-		}
-	}
-	return hints
-}
-
-func defMatchesAnyHint(d calleeDef, hints []string) bool {
+func slotMatchesAnyHint(defHints, hints []string) bool {
 	for _, h := range hints {
 		if h == "" {
 			continue
 		}
-		for _, dh := range d.hints {
+		for _, dh := range defHints {
 			if dh == "" {
 				continue
 			}
