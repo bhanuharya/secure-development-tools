@@ -1,5 +1,30 @@
 # Changelog
 
+## 2026-12-08
+
+- Endpoints (`requirePrincipalCheck`): when a route invariant requires a principal or owner check and the
+  handler body cannot be resolved, the invariant now fails closed ("could not check caller, owner, or tenant
+  identity") instead of silently passing. Builds with `requirePrincipalCheck` invariants may now fail on
+  routes whose handlers were previously skipped.
+- Endpoints (actix-web & BOLA): BOLA and `requirePrincipalCheck` analysis now resolves Rust actix-web
+  handlers (inline closures, attribute macros, and module-qualified functions across `src/`), matches
+  SQLx/Diesel sinks, and strips single-line and multi-line logging calls (including bare Rust `info!`/`debug!`
+  macros) before checking for caller identity.
+- Endpoints (auth gates): the built-in gate list now matches whole identifier words and drops broad substring
+  matches so non-auth middleware (`requireJSON`, `verifySchema`, `csrfToken`, `sessionMiddleware`,
+  `imageProcessor`, `checkUserAgent`, `validateUserInput`, `validateAccountNumberFormat`) no longer marks
+  public routes as authenticated. Use `endpoints.authGates` in `.sdt.yml` to declare custom gates.
+- Endpoints (webhooks & OpenAPI): public state-changing webhook and partner callback routes without visible
+  HMAC, header, or body-field (`signature_key`) signature verification are now reported as
+  `scp.endpoints.webhook-without-signature-check`. `sdt endpoints --format openapi` exports discovered routes
+  as an OpenAPI 3.0.3 document for headless Burp Pro scans.
+- Dependencies (Python reachability): expanded PyPI-to-import aliases (~80 packages including `PyJWT`,
+  `python-jose`, `pycryptodome`, and `python-dotenv`) and fail safe to `unknown` for unmapped alias-prone
+  names so real CVEs are no longer hidden as `unreachable`.
+- CI & JWT rules: added first-party OpenGrep rules for Jenkinsfiles (Groovy `sh` interpolation, double-quoted
+  credential/secret variables including `*_PSW`, mutable `@Library` branches, `curl | sh`), Bitbucket
+  Pipelines (`curl | sh`, mutable container images and pipes), and Java, Python, and JavaScript JWT validation.
+
 ## 2026-12-07
 
 - Secrets: a new Gitleaks rule, `sdt-config-password`, reports passwords and secrets in configuration files that

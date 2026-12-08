@@ -268,34 +268,158 @@ var (
 	pyTopModule = regexp.MustCompile(`^[A-Za-z0-9_]+`)
 )
 
-// pyAliases maps distribution names to import names where they differ.
-var pyAliases = map[string]string{
-	"pyyaml": "yaml", "pillow": "PIL", "beautifulsoup4": "bs4",
-	"scikit-learn": "sklearn", "python-dateutil": "dateutil",
-	"pyopenssl": "OpenSSL", "pymysql": "pymysql", "psycopg2": "psycopg2",
-	"psycopg2-binary": "psycopg2", "pillow-simd": "PIL",
+// pyAliases maps normalized PyPI distribution names (lowercase, hyphenated or
+// dotted) to their known top-level Python import names where the package name
+// and import name differ.
+var pyAliases = map[string][]string{
+	"pyyaml":                     {"yaml"},
+	"pillow":                     {"pil"},
+	"pillow-simd":                {"pil"},
+	"beautifulsoup4":             {"bs4"},
+	"scikit-learn":               {"sklearn"},
+	"scikit-image":               {"skimage"},
+	"python-dateutil":            {"dateutil"},
+	"pyopenssl":                  {"openssl"},
+	"pyjwt":                      {"jwt"},
+	"python-jose":                {"jose"},
+	"pycryptodome":               {"crypto"},
+	"pycryptodomex":              {"cryptodome"},
+	"python-dotenv":              {"dotenv"},
+	"python-multipart":           {"multipart", "python_multipart"},
+	"opencv-python":              {"cv2"},
+	"opencv-python-headless":     {"cv2"},
+	"opencv-contrib-python":      {"cv2"},
+	"attrs":                      {"attr", "attrs"},
+	"dnspython":                  {"dns"},
+	"pynacl":                     {"nacl"},
+	"python-magic":               {"magic"},
+	"python-magic-bin":           {"magic"},
+	"websocket-client":           {"websocket"},
+	"mysqlclient":                {"mysqldb"},
+	"pymysql":                    {"pymysql"},
+	"psycopg2":                   {"psycopg2"},
+	"psycopg2-binary":            {"psycopg2"},
+	"psycopg-binary":             {"psycopg"},
+	"pygithub":                   {"github"},
+	"python-gitlab":              {"gitlab"},
+	"python-ldap":                {"ldap"},
+	"python-slugify":             {"slugify"},
+	"python-docx":                {"docx"},
+	"python-pptx":                {"pptx"},
+	"python-gnupg":               {"gnupg"},
+	"python-decouple":            {"decouple"},
+	"python-json-logger":         {"pythonjsonlogger"},
+	"python-socketio":            {"socketio"},
+	"python-engineio":            {"engineio"},
+	"python-consul":              {"consul"},
+	"python-whois":               {"whois"},
+	"python-memcached":           {"memcache"},
+	"python-snappy":              {"snappy"},
+	"python-levenshtein":         {"levenshtein"},
+	"djangorestframework":        {"rest_framework"},
+	"django-cors-headers":        {"corsheaders"},
+	"django-filter":              {"django_filters"},
+	"django-environ":             {"environ"},
+	"django-storages":            {"storages"},
+	"django-allauth":             {"allauth"},
+	"google-auth":                {"google"},
+	"google-api-python-client":   {"googleapiclient"},
+	"protobuf":                   {"google"},
+	"grpcio":                     {"grpc"},
+	"grpcio-tools":               {"grpc_tools"},
+	"pymongo":                    {"pymongo", "bson", "gridfs"},
+	"pymupdf":                    {"fitz"},
+	"pdfminer.six":               {"pdfminer"},
+	"argon2-cffi":                {"argon2"},
+	"pysaml2":                    {"saml2"},
+	"python3-saml":               {"onelogin"},
+	"social-auth-core":           {"social_core"},
+	"social-auth-app-django":     {"social_django"},
+	"slackclient":                {"slack"},
+	"snowflake-connector-python": {"snowflake"},
+	"kafka-python":               {"kafka"},
+	"pyserial":                   {"serial"},
+	"pyusb":                      {"usb"},
+	"pyzmq":                      {"zmq"},
+	"pyicu":                      {"icu"},
+	"fpdf2":                      {"fpdf"},
+	"pyhamcrest":                 {"hamcrest"},
+	"msgpack-python":             {"msgpack"},
+	"factory-boy":                {"factory"},
+	"vcrpy":                      {"vcr"},
+	"ruamel.yaml":                {"ruamel"},
+	"zope.interface":             {"zope"},
+	"pysmb":                      {"smb"},
+	"plaid-python":               {"plaid"},
+	"aws-cdk-lib":                {"aws_cdk"},
+	"setuptools":                 {"setuptools", "pkg_resources"},
 }
 
-func importNames(dist string) []string {
-	norm := strings.ToLower(strings.ReplaceAll(dist, "-", "_"))
-	names := []string{norm}
-	if top := pyTopModule.FindString(norm); top != "" && top != norm {
-		names = append(names, top)
+// pyAliasProneRe matches unmapped PyPI distribution names that commonly import
+// under a different top-level module name (e.g. pyfoo, python-foo, foo-python,
+// foo-client, foo-sdk, foo.bar namespace packages, or trailing-version names).
+var pyAliasProneRe = regexp.MustCompile(`^(?:py[a-z0-9]|python3?-)|(?:-(?:python|py|client|sdk|binary|headless|contrib|cffi))$|\.|\d+$`)
+
+func pyLookupAliases(dist string) ([]string, bool) {
+	lower := strings.ToLower(strings.TrimSpace(dist))
+	if aliases, ok := pyAliases[lower]; ok {
+		return aliases, true
 	}
-	if alias, ok := pyAliases[strings.ToLower(strings.ReplaceAll(dist, "_", "-"))]; ok {
-		names = append(names, strings.ToLower(alias))
+	canon := pyNameSeparators.ReplaceAllString(lower, "-")
+	if aliases, ok := pyAliases[canon]; ok {
+		return aliases, true
 	}
-	if alias, ok := pyAliases[norm]; ok {
-		names = append(names, strings.ToLower(alias))
+	return nil, false
+}
+
+func importNames(dist string) ([]string, bool) {
+	lower := strings.ToLower(strings.TrimSpace(dist))
+	canon := pyNameSeparators.ReplaceAllString(lower, "-")
+	norm := strings.ReplaceAll(canon, "-", "_")
+	seen := map[string]bool{}
+	var names []string
+	add := func(s string) {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s != "" && !seen[s] {
+			seen[s] = true
+			names = append(names, s)
+		}
 	}
-	return names
+	add(norm)
+	if top := pyTopModule.FindString(norm); top != "" {
+		add(top)
+	}
+	aliases, knownAlias := pyLookupAliases(dist)
+	for _, a := range aliases {
+		add(a)
+	}
+	// Heuristic import candidates for unmapped namespace / python-* / *-python packages.
+	for _, ns := range []string{"google-cloud-", "azure-", "opentelemetry-"} {
+		if strings.HasPrefix(canon, ns) {
+			add(strings.SplitN(canon, "-", 2)[0])
+		}
+	}
+	if dot := strings.IndexByte(lower, '.'); dot > 0 {
+		add(lower[:dot])
+	}
+	for _, pref := range []string{"python-", "python3-"} {
+		if strings.HasPrefix(canon, pref) {
+			add(strings.ReplaceAll(strings.TrimPrefix(canon, pref), "-", "_"))
+		}
+	}
+	for _, suf := range []string{"-python", "-py", "-binary"} {
+		if strings.HasSuffix(canon, suf) {
+			add(strings.ReplaceAll(strings.TrimSuffix(canon, suf), "-", "_"))
+		}
+	}
+	return names, knownAlias
 }
 
 func (inv *inventory) resolvePython(pkg, target string) *finding.Reachability {
 	if len(inv.pyFiles) == 0 {
 		return &finding.Reachability{State: Unknown, Reason: "no python sources under root"}
 	}
-	candidates := importNames(pkg)
+	candidates, knownAlias := importNames(pkg)
 	dynSeen := false
 	for _, f := range inv.pyFiles {
 		raw, err := os.ReadFile(f)
@@ -343,6 +467,14 @@ func (inv *inventory) resolvePython(pkg, target string) *finding.Reachability {
 	// ruled out by a missing import.
 	if !inv.pyDeclaredDirect(pkg, target) {
 		return &finding.Reachability{State: Unknown, Reason: "not imported, and not declared as a direct dependency; cannot rule out use through another package"}
+	}
+	// Soundness guard: if an unmapped PyPI package uses a naming convention
+	// whose import name often differs from its distribution name (py*, python-*,
+	// *-client, namespace packages, etc.), refuse to claim unreachable.
+	lowerPkg := strings.ToLower(strings.TrimSpace(pkg))
+	canonPkg := pyNameSeparators.ReplaceAllString(lowerPkg, "-")
+	if !knownAlias && (pyAliasProneRe.MatchString(lowerPkg) || pyAliasProneRe.MatchString(canonPkg)) {
+		return &finding.Reachability{State: Unknown, Reason: "PyPI distribution name may differ from its import name; cannot prove absence"}
 	}
 	return &finding.Reachability{State: Unreachable, Reason: "package not imported by any walked python source"}
 }

@@ -21,7 +21,7 @@ func TestGateMatchingUsesCallableName(t *testing.T) {
 		{`cors({allowedHeaders: ['Authorization']})`, false},
 	}
 	for _, tc := range cases {
-		if got := defaultGates.re.MatchString(callableName(tc.expr)); got != tc.gate {
+		if got := defaultGates.Matches(callableName(tc.expr)); got != tc.gate {
 			t.Errorf("%s: gate=%v, want %v", tc.expr, got, tc.gate)
 		}
 	}

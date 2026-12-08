@@ -33,9 +33,11 @@ func AnalyzeWithRoot(root string, inv *Inventory, cfg config.EndpointsCfg) ([]*f
 	if err != nil {
 		return nil, err
 	}
-	bolaFindings := analyzeBOLA(root, sanitizeInventory(inv), rules)
+	cleanInv := sanitizeInventory(inv)
+	bolaFindings := analyzeBOLA(root, cleanInv, rules)
+	webhookFindings := analyzeWebhooks(root, cleanInv)
 	invFindings := EvaluateInvariants(root, inv, invDoc)
-	if len(bolaFindings) == 0 && len(invFindings) == 0 {
+	if len(bolaFindings) == 0 && len(webhookFindings) == 0 && len(invFindings) == 0 {
 		return base, nil
 	}
 	// Avoid duplicating a route that already received a higher-severity route finding.
@@ -53,12 +55,13 @@ func AnalyzeWithRoot(root string, inv *Inventory, cfg config.EndpointsCfg) ([]*f
 		covered[fmt.Sprintf("%s|%s|%d", ep, path, line)] = true
 	}
 	merged := append([]*finding.Finding{}, base...)
-	for _, f := range bolaFindings {
+	for _, f := range append(bolaFindings, webhookFindings...) {
 		ep, _ := f.Metadata["endpoint"].(string)
 		key := fmt.Sprintf("%s|%s|%d", ep, f.Location.Path, *f.Location.StartLine)
 		if covered[key] {
 			continue
 		}
+		covered[key] = true
 		merged = append(merged, f)
 	}
 	// Explicit repo security invariants are always reported (never masked by
@@ -89,9 +92,12 @@ var directDataAccessRe = regexp.MustCompile(
 		`FindByID|FindById|GetByID|GetById|DeleteByID|DeleteById|UpdateByID|UpdateById|` +
 		`findUnique|findUniqueOrThrow|findFirst|findFirstOrThrow|findByPk|findByIdAndUpdate|findByIdAndDelete|findByIdAndRemove|deleteOne|updateOne|findOneAndUpdate|findOneAndDelete|` +
 		`get_object_or_404|QueryRow|QueryRowContext|ExecContext|` +
+		`sqlx::query(?:_as|_scalar)?!?|query_as!|query_scalar!|` +
+		`diesel::(?:delete|update)|` +
 		`db\.(?:First|Take|Find|Delete|Updates|Update|Save|Model|Where|Exec|QueryRow|query|get|execute|scalar|scalars|delete)|` +
 		`(?:objects|session)\.(?:get|filter|query|delete|execute|scalar|scalars)` +
 		`)\s*\(` +
+		`|(?:(?:::|\.)(find_by_id|delete_by_id|find_one|fetch_one|fetch_optional|fetch_all|get_result)(?:::<[^>]+>)?)\s*\(` +
 		`|(?i)\b(?:SELECT\s+.+\s+FROM\s+\w+\s+WHERE|UPDATE\s+\w+\s+SET\s+.+\s+WHERE|DELETE\s+FROM\s+\w+\s+WHERE)\b`,
 )
 
@@ -99,7 +105,8 @@ var directDataAccessRe = regexp.MustCompile(
 // scopes the object lookup to the caller, owner, user, account, or tenant.
 var ownershipQueryRe = regexp.MustCompile(
 	`(?i)\b(?:find|get|delete|remove|update|exists)\w*ByIdAnd(?:User|Owner|Tenant|Account|Member|Org|Organization|Customer|Caller|Creator|Author)\w*\s*\(` +
-		`|(?i)\b(?:find|get|delete|update)\w*(?:ForUser|ForOwner|ForTenant|OwnedBy|ByOwner)\w*\s*\(` +
+		`|(?i)\b(?:find|get|delete|remove|update|exists)\w*_by_id_and_(?:user|owner|tenant|account|member|org|organization|customer|caller|creator|author)\w*\s*\(` +
+		`|(?i)\b(?:find|get|delete|update)\w*(?:ForUser|ForOwner|ForTenant|OwnedBy|ByOwner|_for_user|_for_owner|_for_tenant|_owned_by)\w*\s*\(` +
 		`|(?i)\b(?:user_id|owner_id|tenant_id|account_id|org_id|created_by)\s*=\s*`,
 )
 
@@ -110,14 +117,29 @@ var principalBindingRe = regexp.MustCompile(
 	`\b(` +
 		`Principal|Authentication|AuthenticationPrincipal|SecurityContextHolder|SecurityUtils|` +
 		`getUserPrincipal|getCurrentUser|currentUser|current_user|get_current_user|loggedInUser|authUser|sessionUser|` +
+		`AuthenticatedUser|AuthUser|CurrentUser|UserClaims|TokenClaims|ReqData|Identity|` +
 		`req\.user|req\.auth|req\.session|request\.user|ctx\.user|context\.user|` +
 		`c\.Locals|ctx\.Locals|c\.UserContext|r\.Context\(\)\.Value|` +
 		`userFromContext|callerFromContext|principalFromContext|actorFromContext|tenantFromContext|` +
 		`claims\.|jwtClaims|tokenClaims|` +
 		`checkOwner\w*|verifyOwner\w*|assertOwner\w*|ensureOwner\w*|isOwner\w*|canAccess\w*|authorize\w*` +
 		`)\b` +
+		`|\.extensions\(\)\.(?:get|get_mut)\b` +
+		`|\b(?:auth|bearer|token)\.token\s*\(` +
 		`|(?i)\bc\.Get\s*\(\s*["'](?:user|uid|sub|subject|principal|claims|account|tenant|owner|caller|actor|member|auth)[^"']*["']\s*\)` +
 		`|(?i)\b(?:caller|current|auth|session|logged_?in|verified)_?(?:user|account|tenant|owner|member|org)_?(?:id)?\b`,
+)
+
+// logCallStartRe matches the start of standalone logging calls and macros
+// (single-line or multi-line), including bare Rust tracing/log macros
+// (trace!, debug!, info!, warn!, error!), so logging caller identity does not
+// falsely count as scoping data access to the caller.
+var logCallStartRe = regexp.MustCompile(
+	`(?im)(?:^|[;{}])\s*(?:` +
+		`(?:this\.)?(?:log|logger|slog|zerolog|zap|console|fmt|logging)\s*\.\s*(?:trace|debug|info|warn|warning|error|fatal|log|print|printf|println|infof|debugf|warnf|errorf)|` +
+		`(?:(?:tracing|log)::)?(?:trace|debug|info|warn|error)!|` +
+		`(?:println|eprintln)!` +
+		`)\s*\(`,
 )
 
 // objectPathParams returns the object-identifying `{param}` names in path.
@@ -287,7 +309,95 @@ func analyzeBOLA(root string, inv *Inventory, rules *conventionRules) []*finding
 }
 
 func hasPrincipalOrOwnershipCheck(code string) bool {
-	return ownershipQueryRe.MatchString(code) || principalBindingRe.MatchString(code)
+	if ownershipQueryRe.MatchString(code) {
+		return true
+	}
+	nonLog := stripLogCalls(code)
+	return principalBindingRe.MatchString(nonLog)
+}
+
+// stripLogCalls removes standalone logging calls and macros (including
+// multi-line calls and bare Rust info!/debug!/warn!/error!/trace! macros) by
+// balancing parentheses from the opening `(` of each log call.
+func stripLogCalls(code string) string {
+	var b strings.Builder
+	b.Grow(len(code))
+	cursor := 0
+	for cursor < len(code) {
+		loc := logCallStartRe.FindStringIndex(code[cursor:])
+		if loc == nil {
+			b.WriteString(code[cursor:])
+			break
+		}
+		matchStart := cursor + loc[0]
+		openParen := cursor + loc[1] - 1
+		// Keep a leading statement delimiter (`;`, `{`, `}`) matched by logCallStartRe.
+		callStart := matchStart
+		if code[callStart] == ';' || code[callStart] == '{' || code[callStart] == '}' {
+			callStart++
+		}
+		b.WriteString(code[cursor:callStart])
+		end := scanBalancedCallEnd(code, openParen)
+		// Consume optional trailing whitespace + semicolon on the same line.
+		for end < len(code) && (code[end] == ' ' || code[end] == '\t') {
+			end++
+		}
+		if end < len(code) && code[end] == ';' {
+			end++
+		}
+		b.WriteByte(' ')
+		cursor = end
+	}
+	return b.String()
+}
+
+// scanBalancedCallEnd returns the offset immediately after the `)` closing
+// code[openParen], skipping double-quoted strings and single-line single-quoted
+// strings/chars. If unbalanced, it stops at the end of the line.
+func scanBalancedCallEnd(code string, openParen int) int {
+	depth := 0
+	n := len(code)
+	for i := openParen; i < n; i++ {
+		switch code[i] {
+		case '"':
+			for i++; i < n && code[i] != '"'; i++ {
+				if code[i] == '\\' {
+					i++
+				}
+			}
+		case '\'':
+			// Skip JS/Python single-quoted string or Rust char literal only if
+			// closed on the same line, so Rust lifetimes ('a, 'static) never
+			// consume code past the line.
+			lineEnd := i + 1
+			for lineEnd < n && code[lineEnd] != '\n' {
+				lineEnd++
+			}
+			for j := i + 1; j < lineEnd; j++ {
+				if code[j] == '\\' {
+					j++
+					continue
+				}
+				if code[j] == '\'' {
+					i = j
+					break
+				}
+			}
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+		}
+	}
+	// Unbalanced fallback: stop at end of the opening line.
+	end := openParen
+	for end < n && code[end] != '\n' {
+		end++
+	}
+	return end
 }
 
 func findDirectDataAccess(code string) string {
@@ -297,6 +407,9 @@ func findDirectDataAccess(code string) string {
 	}
 	if len(m) > 1 && m[1] != "" {
 		return m[1]
+	}
+	if len(m) > 2 && m[2] != "" {
+		return m[2]
 	}
 	// SQL match: return a short redacted summary rather than raw query text.
 	upper := strings.ToUpper(strings.TrimSpace(m[0]))
@@ -367,10 +480,10 @@ func readConfinedFile(absRoot, rel string) ([]byte, bool) {
 }
 
 // extractHandlerBody locates the route's handler source (signature + body) for
-// Spring, Go, Express/NestJS, and Flask/FastAPI. It also returns the 1-based
-// closing line in rt.File when the handler body is anchored at rt.Line (0 when
-// the named handler lives elsewhere in the file or in a sibling file). Returns
-// ("", 0, false) whenever the body cannot be located cleanly.
+// Spring, Go, Express/NestJS, Flask/FastAPI, and Rust actix-web. It also returns
+// the 1-based closing line in rt.File when the handler body is anchored at
+// rt.Line (0 when the named handler lives elsewhere in the file or in a sibling
+// file). Returns ("", 0, false) whenever the body cannot be located cleanly.
 func extractHandlerBody(absRoot string, rt Route) (string, int, bool) {
 	src, ok := readConfinedFile(absRoot, rt.File)
 	if !ok {
@@ -388,6 +501,11 @@ func extractHandlerBody(absRoot string, rt Route) (string, int, bool) {
 			return body, endLine, true
 		}
 		return extractNamedJSHandler(src, rt.Handler)
+	case rt.Framework == "actix":
+		if body, endLine, ok := extractInlineRustFromLine(src, rt.Line); ok {
+			return body, endLine, true
+		}
+		return extractNamedRustHandler(absRoot, rt.File, src, rt.Handler)
 	default:
 		// Go frameworks: gin, echo, fiber, chi, nethttp.
 		if body, endLine, ok := extractInlineGoFromLine(src, rt.Line); ok {
@@ -627,10 +745,233 @@ func extractNamedGoHandler(absRoot, relFile string, src []byte, handler string) 
 	return "", 0, false
 }
 
+// extractInlineRustFromLine extracts an actix-web attribute macro handler
+// (#[get(...)] async fn ...) or inline closure handler anchored at line.
+func extractInlineRustFromLine(src []byte, line int) (string, int, bool) {
+	start := lineStartOffset(src, line)
+	if start < 0 {
+		return "", 0, false
+	}
+	endLine := start
+	for endLine < len(src) && src[endLine] != '\n' {
+		endLine++
+	}
+	trimmed := strings.TrimSpace(string(src[start:endLine]))
+	if strings.HasPrefix(trimmed, "#[") ||
+		strings.HasPrefix(trimmed, "fn ") ||
+		strings.HasPrefix(trimmed, "async fn ") ||
+		strings.HasPrefix(trimmed, "pub ") {
+		return extractRustBalancedBlock(src, start, start)
+	}
+	if bar := strings.IndexByte(trimmed, '|'); bar >= 0 && strings.Contains(trimmed[bar:], "{") {
+		if relBar := bytes.IndexByte(src[start:endLine], '|'); relBar >= 0 {
+			return extractRustBalancedBlock(src, start+relBar, start+relBar)
+		}
+	}
+	return "", 0, false
+}
+
+// extractNamedRustHandler finds `fn <name>(...) { ... }` in src or matching
+// Rust module files under the same crate. When handler carries a module path
+// (e.g. `orders::get` or `crate::handlers::orders::get`), or src imports the
+// handler via `use ...::<name>`, only files matching that module path are
+// considered so same-name handlers in sibling modules are never confused.
+func extractNamedRustHandler(absRoot, relFile string, src []byte, handler string) (string, int, bool) {
+	name := trailingIdentifier(handler)
+	if name == "" {
+		return "", 0, false
+	}
+	modParts := rustModuleParts(handler)
+	re := regexp.MustCompile(`(?m)^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?fn\s+` + regexp.QuoteMeta(name) + `\s*(?:<[^>]*>)?\s*\(`)
+
+	// Unqualified handler (or self::<name>): prefer the route's own file first.
+	if len(modParts) == 0 {
+		if loc := re.FindIndex(src); loc != nil {
+			body, _, ok := extractRustBalancedBlock(src, loc[0], loc[0])
+			return body, 0, ok
+		}
+		// Check whether src imports the handler from a specific module (`use foo::bar::name`).
+		modParts = rustUseModuleParts(src, name)
+	} else {
+		// Qualified handler may live in an inline `mod <last> { ... }` inside src.
+		if body, ok := extractRustInlineModHandler(src, modParts[len(modParts)-1], re); ok {
+			return body, 0, true
+		}
+	}
+
+	// Walk sibling .rs files in the same crate/src directory (skipping tests/ and target/).
+	searchDir := filepath.Dir(filepath.FromSlash(relFile))
+	for dir := searchDir; dir != "" && dir != "."; dir = filepath.Dir(dir) {
+		if filepath.Base(dir) == "src" {
+			searchDir = dir
+			break
+		}
+		if _, err := os.Stat(filepath.Join(absRoot, dir, "Cargo.toml")); err == nil {
+			searchDir = dir
+			break
+		}
+	}
+	absSearch := filepath.Join(absRoot, searchDir)
+	modSuffix := strings.Join(modParts, "/")
+	routeDir := filepath.ToSlash(filepath.Dir(filepath.FromSlash(relFile)))
+
+	type rsCandidate struct {
+		rel  string
+		body string
+	}
+	var matches []rsCandidate
+	_ = filepath.WalkDir(absSearch, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			base := d.Name()
+			if base == "target" || base == "tests" || base == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(d.Name(), ".rs") || strings.HasSuffix(d.Name(), "_test.rs") {
+			return nil
+		}
+		rel, rerr := filepath.Rel(absRoot, p)
+		if rerr != nil {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		if relSlash == relFile {
+			return nil
+		}
+		if modSuffix != "" && !rustFileMatchesModule(relSlash, modSuffix) {
+			return nil
+		}
+		sibSrc, ok := readConfinedFile(absRoot, relSlash)
+		if !ok {
+			return nil
+		}
+		if loc := re.FindIndex(sibSrc); loc != nil {
+			if body, _, ok := extractRustBalancedBlock(sibSrc, loc[0], loc[0]); ok {
+				matches = append(matches, rsCandidate{rel: relSlash, body: body})
+			}
+		}
+		return nil
+	})
+	if len(matches) == 1 {
+		return matches[0].body, 0, true
+	}
+	if len(matches) > 1 && modSuffix != "" {
+		// Disambiguate nested modules with the same suffix by preferring the
+		// file directly relative to the route file's directory or crate src dir.
+		wantDirect := []string{
+			routeDir + "/" + modSuffix + ".rs",
+			routeDir + "/" + modSuffix + "/mod.rs",
+			filepath.ToSlash(searchDir) + "/" + modSuffix + ".rs",
+			filepath.ToSlash(searchDir) + "/" + modSuffix + "/mod.rs",
+		}
+		for _, want := range wantDirect {
+			want = strings.TrimPrefix(want, "./")
+			for _, m := range matches {
+				if m.rel == want {
+					return m.body, 0, true
+				}
+			}
+		}
+	}
+	return "", 0, false
+}
+
+// rustModuleParts extracts normalized module path segments from a Rust handler
+// path such as `crate::handlers::orders::get` -> `["handlers", "orders"]`.
+func rustModuleParts(handler string) []string {
+	h := strings.TrimSpace(handler)
+	if !strings.Contains(h, "::") {
+		return nil
+	}
+	raw := strings.Split(h, "::")
+	raw = raw[:len(raw)-1]
+	var out []string
+	for _, seg := range raw {
+		seg = strings.TrimSpace(seg)
+		switch seg {
+		case "", "crate", "self", "super":
+			continue
+		default:
+			out = append(out, seg)
+		}
+	}
+	return out
+}
+
+// rustUseModuleParts looks for `use <mod>::<name>` or `use <mod>::{..., <name>, ...}`
+// in src to recover the module path of an imported bare handler identifier.
+func rustUseModuleParts(src []byte, name string) []string {
+	re := regexp.MustCompile(`(?m)^\s*(?:pub(?:\s*\([^)]*\))?\s+)?use\s+([A-Za-z0-9_:]+)::(?:` +
+		regexp.QuoteMeta(name) + `\b|\{[^}\n]*\b` + regexp.QuoteMeta(name) + `\b[^}\n]*\})`)
+	m := re.FindSubmatch(src)
+	if len(m) < 2 {
+		return nil
+	}
+	return rustModuleParts(string(m[1]) + "::" + name)
+}
+
+func rustFileMatchesModule(relSlash, modSuffix string) bool {
+	noExt := strings.TrimSuffix(relSlash, ".rs")
+	if noExt == modSuffix || strings.HasSuffix(noExt, "/"+modSuffix) {
+		return true
+	}
+	if strings.HasSuffix(noExt, "/mod") {
+		modDir := strings.TrimSuffix(noExt, "/mod")
+		if modDir == modSuffix || strings.HasSuffix(modDir, "/"+modSuffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractRustInlineModHandler(src []byte, modName string, fnRe *regexp.Regexp) (string, bool) {
+	modRe := regexp.MustCompile(`(?m)^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+` + regexp.QuoteMeta(modName) + `\s*\{`)
+	loc := modRe.FindIndex(src)
+	if loc == nil {
+		return "", false
+	}
+	s := string(src)
+	open := loc[1] - 1
+	closeIdx := rsClose(s, open)
+	if closeIdx < 0 {
+		return "", false
+	}
+	modBody := src[open : closeIdx+1]
+	if fnLoc := fnRe.FindIndex(modBody); fnLoc != nil {
+		if body, _, ok := extractRustBalancedBlock(modBody, fnLoc[0], fnLoc[0]); ok {
+			return body, true
+		}
+	}
+	return "", false
+}
+
+// extractRustBalancedBlock extracts a Rust fn/closure block starting from the
+// first `{` at or after searchFrom, delegating Rust string/raw-string/char/
+// lifetime/comment lexing to rsFindBodyBrace and rsClose in resolve_rust.go.
+func extractRustBalancedBlock(src []byte, sigStart, searchFrom int) (string, int, bool) {
+	s := string(src)
+	open := rsFindBodyBrace(s, searchFrom)
+	if open < 0 {
+		return "", 0, false
+	}
+	closeIdx := rsClose(s, open)
+	if closeIdx < 0 {
+		return "", 0, false
+	}
+	return s[sigStart : closeIdx+1], lineNumberAt(src, closeIdx), true
+}
+
 func trailingIdentifier(handler string) string {
 	h := strings.TrimSpace(handler)
 	if h == "" || strings.ContainsAny(h, " \t\n(") {
 		return ""
+	}
+	if sep := strings.LastIndex(h, "::"); sep >= 0 {
+		h = h[sep+2:]
 	}
 	if dot := strings.LastIndexByte(h, '.'); dot >= 0 {
 		h = h[dot+1:]

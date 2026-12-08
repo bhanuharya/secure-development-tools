@@ -18,7 +18,7 @@ sources:
       - dart
       - flutter
       - rust
-    expected_rule_count: 148
+    expected_rule_count: 161
   - id: aikido
     repository: https://github.com/AikidoSec/opengrep-rules
     license: MIT

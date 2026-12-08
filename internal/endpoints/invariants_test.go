@@ -176,3 +176,92 @@ func TestExampleInvariantsFileParsesCleanly(t *testing.T) {
 		t.Fatalf("example invariants should include both routeInvariants and domainInvariants")
 	}
 }
+
+func TestRequirePrincipalCheckFailsClosedOnUnresolvedAndChecksActix(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteFile(t, filepath.Join(dir, endpoints.RepoInvariantsFile), `
+apiVersion: secure-dev/invariants/v1alpha1
+kind: SecurityInvariants
+routeInvariants:
+  - id: accounts-require-principal
+    paths: ["/api/accounts/**"]
+    minProtection: authenticated
+    requirePrincipalCheck: true
+    severity: error
+    cwe: ["CWE-639"]
+`)
+	// Go file where the handler named in the route does not exist locally (unresolved).
+	mustWriteFile(t, filepath.Join(dir, "routes.go"), "package main\nfunc register() {}\n")
+	// Express file where the handler is imported from another module (unresolved).
+	mustWriteFile(t, filepath.Join(dir, "routes.js"), "const { getAccount } = require('./handlers');\nrouter.get('/api/accounts/:id', getAccount);\n")
+	// Rust actix file with one handler missing principal, one binding Claims, and one unresolved.
+	mustWriteFile(t, filepath.Join(dir, "Cargo.toml"), "[package]\nname = \"broker\"\nversion = \"0.1.0\"\n")
+	mustWriteFile(t, filepath.Join(dir, "src", "routes.rs"), `use actix_web::{get, web, HttpResponse};
+
+#[get("/api/accounts/{accountId}")]
+async fn get_account_unsafe(path: web::Path<String>) -> HttpResponse {
+    let _ = fetch_account(&path);
+    HttpResponse::Ok().finish()
+}
+
+#[get("/api/accounts/{accountId}/safe")]
+async fn get_account_safe(path: web::Path<String>, user: web::ReqData<UserClaims>) -> HttpResponse {
+    let _ = fetch_account_for(&path, &user.sub);
+    HttpResponse::Ok().finish()
+}
+`)
+
+	inv := &endpoints.Inventory{
+		Schema: endpoints.Schema,
+		Root:   ".",
+		Routes: []endpoints.Route{
+			// Unresolved Go handler -> must FAIL CLOSED with "could not check"
+			{Service: ".", Framework: "gin", Method: "GET", Path: "/api/accounts/{id}", Handler: "missingHandler", File: "routes.go", Line: 2, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			// Unresolved Express imported handler -> must FAIL CLOSED with "could not check"
+			{Service: ".", Framework: "express", Method: "GET", Path: "/api/accounts/{id}", Handler: "getAccount", File: "routes.js", Line: 2, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			// Rust actix unsafe handler -> must fail with missing principal
+			{Service: ".", Framework: "actix", Method: "GET", Path: "/api/accounts/{accountId}", Handler: "get_account_unsafe", File: "src/routes.rs", Line: 3, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			// Rust actix safe handler -> must PASS
+			{Service: ".", Framework: "actix", Method: "GET", Path: "/api/accounts/{accountId}/safe", Handler: "get_account_safe", File: "src/routes.rs", Line: 9, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+			// Rust actix missing handler -> must FAIL CLOSED with "could not check"
+			{Service: ".", Framework: "actix", Method: "DELETE", Path: "/api/accounts/{accountId}", Handler: "handlers::missing_delete", File: "src/routes.rs", Line: 1, Protection: endpoints.ProtAuthenticated, Evidence: []string{"auth"}, Confidence: "high"},
+		},
+	}
+
+	fs, err := endpoints.AnalyzeWithRoot(dir, inv, config.Defaults().Endpoints)
+	if err != nil {
+		t.Fatalf("AnalyzeWithRoot: %v", err)
+	}
+	byKey := map[string]*finding.Finding{}
+	for _, f := range fs {
+		if f.Rule.ID == endpoints.RuleInvariantViolated {
+			key := f.Location.Path + ":" + f.Metadata["endpoint"].(string)
+			byKey[key] = f
+		}
+	}
+	if len(byKey) != 4 {
+		t.Fatalf("want 4 invariant findings (3 unresolved + 1 unsafe actix), got %d: %+v", len(byKey), byKey)
+	}
+	for _, unresolvedKey := range []string{
+		"routes.go:GET /api/accounts/{id}",
+		"routes.js:GET /api/accounts/{id}",
+		"src/routes.rs:DELETE /api/accounts/{accountId}",
+	} {
+		f, ok := byKey[unresolvedKey]
+		if !ok {
+			t.Errorf("missing fail-closed finding for %s", unresolvedKey)
+			continue
+		}
+		if !strings.Contains(f.Message, "could not check") {
+			t.Errorf("%s: expected 'could not check' in message, got: %s", unresolvedKey, f.Message)
+		}
+	}
+	if f, ok := byKey["src/routes.rs:GET /api/accounts/{accountId}"]; !ok {
+		t.Errorf("missing actix unsafe principal finding")
+	} else if !strings.Contains(f.Message, "does not reference authenticated caller") {
+		t.Errorf("actix unsafe message = %q", f.Message)
+	}
+	if _, ok := byKey["src/routes.rs:GET /api/accounts/{accountId}/safe"]; ok {
+		t.Errorf("safe actix handler binding ReqData<UserClaims> must not be flagged")
+	}
+}

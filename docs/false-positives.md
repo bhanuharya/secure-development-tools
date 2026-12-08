@@ -233,7 +233,11 @@ nothing about it. It is decided from the lock file's dependency graph:
   manifest next to the lock file declares it as a direct dependency
   (`pyproject.toml`, `setup.cfg`, `setup.py`, `Pipfile`, `requirements.in`). A
   package that appears only in `requirements.txt` may be transitive, so it is
-  `unknown`.
+  `unknown`. Common PyPI-to-import aliases (`PyJWT` → `jwt`, `python-jose` →
+  `jose`, `pycryptodome` → `Crypto`, `python-dotenv` → `dotenv`, `PyYAML` →
+  `yaml`, etc.) are mapped explicitly, and unmapped alias-prone distribution
+  names (`py*`, `python-*`, `*-client`, namespace packages) fail safe to
+  `unknown` rather than being marked `unreachable`.
 - Other ecosystems are `unknown`.
 
 Expect most findings to stay `reachable`: an imported framework pulls in most

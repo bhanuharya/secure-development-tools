@@ -83,6 +83,9 @@ RULES: dict[str, RuleEntry] = {
     "scp.endpoints.unprotected-among-protected": (
         "C1", "Authentication bypass", "medium", True,
     ),  # majority-convention heuristic can hit an intentional public route; medium so review confirms
+    "scp.endpoints.webhook-without-signature-check": (
+        "C1", "Authentication bypass", "medium", True,
+    ),  # public webhook/callback without HMAC or signature verification allows forged partner callbacks
 
     # Common deployment and secrets
     "scp.common.deploy.dev-server-start": (
@@ -189,6 +192,8 @@ RULES: dict[str, RuleEntry] = {
     "scp.java.debug.test-endpoint": ("C3", "Defence in depth", "medium", True),
     "scp.java.injection.command": ("C1", "Injection", "high", True),
     "scp.java.injection.sql-string-from-request": ("C1", "Injection", "high", True),
+    "scp.java.jwt.claims-read-without-signature-check": ("C1", "Authentication bypass", "medium", True),
+    "scp.java.jwt.validation-check-disabled": ("C3", "Defence in depth", "high", True),
     "scp.java.logging.secret-in-log-call": ("C2", "Data exposure", "medium", False),
     "scp.java.logging.tostring-prints-secret": ("C2", "Data exposure", "medium", False),
     "scp.java.logic.check-then-act-balance-race": ("C2", "Logic abuse", "medium", True),
@@ -218,6 +223,7 @@ RULES: dict[str, RuleEntry] = {
     "scp.javascript.authz.route-without-auth-middleware": ("C1", "Authentication bypass", "medium", True),
     "scp.javascript.crypto.recoverable-password": ("C2", "Weak credential storage", "high", False),
     "scp.javascript.injection.eval": ("C1", "Injection", "high", True),
+    "scp.javascript.jwt.expiry-not-checked": ("C3", "Defence in depth", "high", True),
     "scp.javascript.logging.secret-in-console": ("C2", "Data exposure", "medium", False),
     "scp.javascript.logging.secret-in-log": ("C2", "Data exposure", "medium", False),
     "scp.javascript.logic.mass-assignment-req-body": ("C2", "Logic abuse", "medium", True),
@@ -250,6 +256,9 @@ RULES: dict[str, RuleEntry] = {
     "scp.python.exec.eval": ("C1", "Injection", "high", True),
     "scp.python.injection.command": ("C1", "Injection", "high", True),
     "scp.python.injection.subprocess-shell": ("C1", "Injection", "high", True),
+    "scp.python.jwt.audience-not-checked": ("C3", "Defence in depth", "high", True),
+    "scp.python.jwt.expiry-not-checked": ("C3", "Defence in depth", "high", True),
+    "scp.python.jwt.signature-verification-disabled": ("C1", "Authentication bypass", "medium", True),
     "scp.python.logging.secret-in-log": ("C2", "Data exposure", "medium", False),
     "scp.python.logic.mass-assignment-from-request": ("C2", "Logic abuse", "medium", True),
     "scp.python.logic.non-constant-time-token-compare": ("C3", "Defence in depth", "medium", False),
@@ -267,6 +276,13 @@ RULES: dict[str, RuleEntry] = {
 
     # YAML, Spring config, gateways and infrastructure
     "scp.generic.nginx.sensitive-location-proxied": ("C1", "Authentication bypass", "high", True),
+    "scp.yaml.ci.bitbucket-curl-pipe-shell": ("C1", "Injection", "high", False),
+    "scp.yaml.ci.bitbucket-unpinned-image": ("C3", "Defence in depth", "high", False),
+    "scp.yaml.ci.bitbucket-unpinned-pipe": ("C3", "Defence in depth", "high", False),
+    "scp.yaml.ci.jenkins-credentials-double-quoted-sh": ("C2", "Data exposure", "high", False),
+    "scp.yaml.ci.jenkins-curl-pipe-shell": ("C1", "Injection", "high", False),
+    "scp.yaml.ci.jenkins-groovy-sh-interpolation": ("C1", "Injection", "high", False),
+    "scp.yaml.ci.jenkins-unpinned-shared-library": ("C3", "Defence in depth", "high", False),
     "scp.yaml.ci.unpinned-action": ("C3", "Defence in depth", "high", False),
     "scp.yaml.consul.acl-disabled": ("C1", "Authentication bypass", "high", True),
     "scp.yaml.consul.api-on-all-interfaces": ("C3", "Defence in depth", "medium", True),

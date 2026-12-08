@@ -1,0 +1,121 @@
+# Java JWT validation: unverified claims decoded without checking the signature,
+# and expiry/signature/audience checks explicitly disabled.
+rules:
+  - id: scp.java.jwt.claims-read-without-signature-check
+    languages: [java]
+    message: >-
+      JWT claims are decoded without verifying the token signature in this method (JWT.decode,
+      parseClaimsJwt, or PlainJWT.parse). Any caller can forge arbitrary subject, account, or role
+      claims without the signing key. Verify the signature first using
+      JWT.require(algorithm).build().verify(token) or
+      Jwts.parserBuilder().setSigningKey(key).build().parseClaimsJws(token).
+    severity: WARNING
+    metadata:
+      title: JWT claims read without verifying signature
+      category: security
+      cwe: ["CWE-345", "CWE-347"]
+      owasp: ["A07:2021 - Identification and Authentication Failures"]
+      confidence: MEDIUM
+    paths:
+      exclude: ["**/src/test/**", "*Test.java"]
+    patterns:
+      - pattern-either:
+          - pattern: JWT.decode(...)
+          - pattern: $P.parseClaimsJwt(...)
+          - pattern: $P.parsePlaintextJwt(...)
+          - pattern: $P.parseUnsecuredClaims(...)
+          - pattern: PlainJWT.parse(...)
+      - pattern-not-inside: JWT.decode(...).getKeyId()
+      - pattern-not-inside: JWT.decode(...).getAlgorithm()
+      - pattern-not-inside: JWT.decode(...).getHeader()
+      - pattern-not-inside: JWT.decode(...).getHeaderClaim(...)
+      - pattern-not-inside: JWT.decode(...).getType()
+      - pattern-not-inside: |
+          $RET $M(...) {
+            ...
+            $V.verify(...);
+            ...
+          }
+      - pattern-not-inside: |
+          $RET $M(...) {
+            ...
+            $T $X = <... $V.verify(...) ...>;
+            ...
+          }
+      - pattern-not-inside: |
+          $RET $M(...) {
+            ...
+            $X = <... $V.verify(...) ...>;
+            ...
+          }
+      - pattern-not-inside: |
+          $RET $M(...) {
+            ...
+            return <... $V.verify(...) ...>;
+            ...
+          }
+      - pattern-not-inside: |
+          $RET $M(...) {
+            ...
+            $P.parseClaimsJws(...);
+            ...
+          }
+      - pattern-not-inside: |
+          $RET $M(...) {
+            ...
+            $T $X = <... $P.parseClaimsJws(...) ...>;
+            ...
+          }
+      - pattern-not-inside: |
+          $RET $M(...) {
+            ...
+            return <... $P.parseClaimsJws(...) ...>;
+            ...
+          }
+      - pattern-not-inside: |
+          $RET $M(...) {
+            ...
+            $T $X = <... $P.parseSignedClaims(...) ...>;
+            ...
+          }
+      - pattern-not-inside: |
+          $RET $M(...) {
+            ...
+            return <... $P.parseSignedClaims(...) ...>;
+            ...
+          }
+      - pattern-not-inside: |
+          $RET $M(...) {
+            ...
+            $T $X = <... $C.processToClaims(...) ...>;
+            ...
+          }
+      - pattern-not-inside: |
+          $RET $M(...) {
+            ...
+            return <... $C.processToClaims(...) ...>;
+            ...
+          }
+
+  - id: scp.java.jwt.validation-check-disabled
+    languages: [java]
+    message: >-
+      JWT signature, expiry, or audience validation is explicitly disabled or bypassed. Tokens
+      that have expired, were forged, or were issued for another application will be accepted.
+      Keep signature, exp, and aud verification enabled on the JWT verifier.
+    severity: WARNING
+    metadata:
+      title: JWT signature, expiry, or audience check disabled
+      category: security
+      cwe: ["CWE-287", "CWE-613"]
+      owasp: ["A07:2021 - Identification and Authentication Failures"]
+      confidence: HIGH
+    paths:
+      exclude: ["**/src/test/**", "*Test.java"]
+    pattern-either:
+      - pattern: $B.ignoreExpiration(...)
+      - pattern: $B.acceptExpiresAt(Long.MAX_VALUE)
+      - pattern: $B.setAllowedClockSkewSeconds(Long.MAX_VALUE)
+      - pattern: $B.setDisableRequireSignature()
+      - pattern: $B.setSkipSignatureVerification()
+      - pattern: $B.setSkipDefaultAudienceValidation()

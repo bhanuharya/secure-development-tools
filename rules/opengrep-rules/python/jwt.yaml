@@ -1,0 +1,114 @@
+# Python JWT validation (PyJWT / python-jose): signature, expiry, or audience
+# verification disabled when decoding tokens.
+rules:
+  - id: scp.python.jwt.signature-verification-disabled
+    languages: [python]
+    message: >-
+      JWT signature verification is disabled or unverified claims are read without a subsequent
+      verified decode in this function. Any caller can forge a token with arbitrary user, account,
+      or role claims without the signing key. Decode tokens with signature verification enabled
+      and an explicit algorithms allowlist.
+    severity: WARNING
+    metadata:
+      title: JWT signature verification disabled
+      category: security
+      cwe: ["CWE-345", "CWE-347"]
+      owasp: ["A07:2021 - Identification and Authentication Failures"]
+      confidence: MEDIUM
+    paths:
+      exclude: ["test_*.py", "*_test.py", "conftest.py"]
+    patterns:
+      - pattern-either:
+          - pattern: 'jwt.decode(..., verify=False, ...)'
+          - pattern: 'jwt.decode(..., options={..., "verify_signature": False, ...}, ...)'
+          - pattern: 'jwt.get_unverified_claims(...)'
+          - pattern: 'jose.jwt.get_unverified_claims(...)'
+          - pattern: 'jose.jwt.decode(..., options={..., "verify_signature": False, ...}, ...)'
+      - pattern-not-inside: |
+          def $F(...):
+            ...
+            <... jwt.decode($TOK, ..., options={..., "verify_signature": False, ...}, ...) ...>
+            ...
+            <... jwt.decode($TOK, $KEY, ...) ...>
+            ...
+      - pattern-not-inside: |
+          def $F(...):
+            ...
+            <... jwt.decode($TOK, ..., options={..., "verify_signature": False, ...}, ...) ...>
+            ...
+            <... jwt.decode($TOK, ..., key=$KEY, ...) ...>
+            ...
+      - pattern-not-inside: |
+          def $F(...):
+            ...
+            <... jwt.decode($TOK, ..., verify=False, ...) ...>
+            ...
+            <... jwt.decode($TOK, $KEY, ...) ...>
+            ...
+      - pattern-not-inside: |
+          def $F(...):
+            ...
+            <... jwt.decode($TOK, $KEY, ...) ...>
+            ...
+            <... jwt.decode($TOK, ..., options={..., "verify_signature": False, ...}, ...) ...>
+            ...
+      - pattern-not-inside: |
+          def $F(...):
+            ...
+            <... jwt.get_unverified_claims($TOK, ...) ...>
+            ...
+            <... jwt.decode($TOK, ...) ...>
+            ...
+      - pattern-not-inside: |
+          def $F(...):
+            ...
+            <... jose.jwt.get_unverified_claims($TOK, ...) ...>
+            ...
+            <... jose.jwt.decode($TOK, ...) ...>
+            ...
+      - pattern-not-inside: |
+          def $F(...):
+            ...
+            <... jose.jwt.decode($TOK, ..., options={..., "verify_signature": False, ...}, ...) ...>
+            ...
+            <... jose.jwt.decode($TOK, $KEY, ...) ...>
+            ...
+
+  - id: scp.python.jwt.expiry-not-checked
+    languages: [python]
+    message: >-
+      JWT expiration (exp) verification is disabled. Expired or leaked tokens remain valid
+      indefinitely. Remove "verify_exp": False / "require_exp": False so PyJWT/python-jose
+      enforces token expiry.
+    severity: WARNING
+    metadata:
+      title: JWT expiry check disabled
+      category: security
+      cwe: ["CWE-613"]
+      owasp: ["A07:2021 - Identification and Authentication Failures"]
+      confidence: HIGH
+    paths:
+      exclude: ["test_*.py", "*_test.py", "conftest.py"]
+    pattern-either:
+      - pattern: 'jwt.decode(..., options={..., "verify_exp": False, ...}, ...)'
+      - pattern: 'jwt.decode(..., options={..., "require_exp": False, ...}, ...)'
+      - pattern: 'jose.jwt.decode(..., options={..., "verify_exp": False, ...}, ...)'
+
+  - id: scp.python.jwt.audience-not-checked
+    languages: [python]
+    message: >-
+      JWT audience (aud) verification is disabled. A token issued by the same identity provider
+      for another client or service will be accepted here. Pass the expected audience= value
+      and keep "verify_aud" enabled.
+    severity: WARNING
+    metadata:
+      title: JWT audience check disabled
+      category: security
+      cwe: ["CWE-287"]
+      owasp: ["A07:2021 - Identification and Authentication Failures"]
+      confidence: HIGH
+    paths:
+      exclude: ["test_*.py", "*_test.py", "conftest.py"]
+    pattern-either:
+      - pattern: 'jwt.decode(..., options={..., "verify_aud": False, ...}, ...)'
+      - pattern: 'jose.jwt.decode(..., options={..., "verify_aud": False, ...}, ...)'

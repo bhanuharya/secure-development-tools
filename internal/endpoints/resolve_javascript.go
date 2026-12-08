@@ -522,7 +522,7 @@ func (js *jsResolver) decide(line int, routeMW []mwRef, state *jsState) (Protect
 	authenticated, role := false, false
 	for _, mw := range chain {
 		name := callableName(mw.expr)
-		if !js.matcher.re.MatchString(name) {
+		if !js.matcher.Matches(name) {
 			continue
 		}
 		authenticated = true
@@ -544,7 +544,7 @@ func (js *jsResolver) decide(line int, routeMW []mwRef, state *jsState) (Protect
 	}
 	evidence = append(evidence, fmt.Sprintf("%s:%d no gate middleware on the route", js.file, line))
 	for _, mw := range chain {
-		if !js.matcher.re.MatchString(callableName(mw.expr)) {
+		if !js.matcher.Matches(callableName(mw.expr)) {
 			evidence = append(evidence, evidenceLine(mw)+" (does not match the gate list)")
 		}
 	}

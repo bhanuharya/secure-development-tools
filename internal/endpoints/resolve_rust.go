@@ -638,7 +638,7 @@ func (r *rsResolver) add(file string, ctx rsCtx, method, handler string, line in
 	var roles, others []string
 	for _, mw := range chain {
 		name := rsGateName(mw.expr)
-		if !r.matcher.re.MatchString(name) {
+		if !r.matcher.Matches(name) {
 			others = append(others, fmt.Sprintf("%s:%d middleware %s on %s (does not match the gate list)",
 				mw.file, mw.line, rsShown(mw.expr), mw.place))
 			continue
@@ -657,7 +657,7 @@ func (r *rsResolver) add(file string, ctx rsCtx, method, handler string, line in
 			}
 		}
 		for _, p := range r.extractors[service+"\x00"+fnName] {
-			if p.outer != "" && p.outer != "Option" && r.matcher.re.MatchString(p.outer) {
+			if p.outer != "" && p.outer != "Option" && r.matcher.Matches(p.outer) {
 				authenticated, rt.Confidence = true, "medium"
 				rt.Evidence = append(rt.Evidence, fmt.Sprintf("%s:%d handler %s takes %s, an authentication extractor",
 					file, p.line, fnName, p.text))
@@ -762,54 +762,142 @@ func rsItemEnd(src string, from int) int {
 	return len(src)
 }
 
+// rsSkipNonCode advances past a Rust comment (line or nested block), string
+// literal, raw string / raw byte string (r#"..."#, br#"..."#), or char literal
+// ('a', '\n', '\”, '\u{...}') starting at src[i], while leaving lifetimes
+// ('a, 'static) untouched. Returns the index immediately after the token.
+func rsSkipNonCode(src string, i int) (int, bool) {
+	n := len(src)
+	if i >= n {
+		return n, false
+	}
+	c := src[i]
+	// Line comment: //...
+	if c == '/' && i+1 < n && src[i+1] == '/' {
+		j := i + 2
+		for j < n && src[j] != '\n' {
+			j++
+		}
+		return j, true
+	}
+	// Block comment: /* ... */ (Rust supports nested block comments).
+	if c == '/' && i+1 < n && src[i+1] == '*' {
+		depth := 1
+		j := i + 2
+		for j+1 < n && depth > 0 {
+			if src[j] == '/' && src[j+1] == '*' {
+				depth++
+				j += 2
+				continue
+			}
+			if src[j] == '*' && src[j+1] == '/' {
+				depth--
+				j += 2
+				continue
+			}
+			j++
+		}
+		if depth > 0 {
+			return n, true
+		}
+		return j, true
+	}
+	// Raw string / raw byte string: r"...", r#"..."#, br"...", br#"..."#.
+	if (c == 'r' || (c == 'b' && i+1 < n && src[i+1] == 'r')) && (i == 0 || !rsWordByte(src[i-1])) {
+		j := i + 1
+		if c == 'b' {
+			j++
+		}
+		hashes := 0
+		for j < n && src[j] == '#' {
+			hashes++
+			j++
+		}
+		if j < n && src[j] == '"' {
+			closer := `"` + strings.Repeat("#", hashes)
+			if end := strings.Index(src[j+1:], closer); end >= 0 {
+				return j + 1 + end + len(closer), true
+			}
+			return n, true
+		}
+	}
+	// Quoted string literal: "..."
+	if c == '"' {
+		for j := i + 1; j < n; j++ {
+			if src[j] == '\\' {
+				j++
+				continue
+			}
+			if src[j] == '"' {
+				return j + 1, true
+			}
+		}
+		return n, true
+	}
+	// Char literal: 'a', '\n', '\'', '\\', '\u{...}'; lifetimes ('a, 'static) are not quotes.
+	if c == '\'' {
+		if i+2 < n && src[i+1] == '\\' {
+			// Start after the escaped byte (i+3) so '\'' does not stop on the escaped quote.
+			limit := min(n, i+16)
+			if end := strings.IndexByte(src[i+3:limit], '\''); end >= 0 {
+				return i + 3 + end + 1, true
+			}
+		} else if i+2 < n && src[i+1] != '\'' && src[i+1] != '\n' && src[i+2] == '\'' {
+			return i + 3, true
+		}
+	}
+	return i, false
+}
+
+// rsFindBodyBrace scans forward from from to the first top-level `{` opening a
+// Rust function or closure body, skipping comments, strings, char literals, and
+// balanced `(...)` / `[...]` headers. Returns -1 if a top-level `;` appears first.
+func rsFindBodyBrace(src string, from int) int {
+	parenDepth, bracketDepth := 0, 0
+	for i := from; i < len(src); i++ {
+		if next, ok := rsSkipNonCode(src, i); ok {
+			i = next - 1
+			continue
+		}
+		switch src[i] {
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case '[':
+			bracketDepth++
+		case ']':
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+		case ';':
+			if parenDepth == 0 && bracketDepth == 0 {
+				return -1
+			}
+		case '{':
+			if parenDepth == 0 && bracketDepth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
 // rsClose returns the offset of the bracket closing src[open], skipping strings, raw strings,
 // char literals and comments (lifetimes such as 'static are not quotes), or -1.
 func rsClose(src string, open int) int {
 	depth := 0
 	for i := open; i < len(src); i++ {
-		switch c := src[i]; {
-		case c == '/' && i+1 < len(src) && src[i+1] == '/':
-			for i < len(src) && src[i] != '\n' {
-				i++
-			}
-		case c == '/' && i+1 < len(src) && src[i+1] == '*':
-			if end := strings.Index(src[i+2:], "*/"); end >= 0 {
-				i += end + 3
-			} else {
-				return -1
-			}
-		case c == 'r' && i+1 < len(src) && (src[i+1] == '"' || src[i+1] == '#') && (i == 0 || !rsWordByte(src[i-1])):
-			j := i + 1
-			for j < len(src) && src[j] == '#' {
-				j++
-			}
-			if j >= len(src) || src[j] != '"' {
-				continue
-			}
-			closer := `"` + strings.Repeat("#", j-i-1)
-			end := strings.Index(src[j+1:], closer)
-			if end < 0 {
-				return -1
-			}
-			i = j + end + len(closer)
-		case c == '"':
-			for i++; i < len(src) && src[i] != '"'; i++ {
-				if src[i] == '\\' {
-					i++
-				}
-			}
-		case c == '\'':
-			// 'a' and '\n' are chars; 'a (a lifetime) is not a quote.
-			if i+2 < len(src) && src[i+1] == '\\' {
-				if end := strings.IndexByte(src[i+2:], '\''); end >= 0 {
-					i += end + 2
-				}
-			} else if i+2 < len(src) && src[i+2] == '\'' {
-				i += 2
-			}
-		case c == '(' || c == '[' || c == '{':
+		if next, ok := rsSkipNonCode(src, i); ok {
+			i = next - 1
+			continue
+		}
+		switch src[i] {
+		case '(', '[', '{':
 			depth++
-		case c == ')' || c == ']' || c == '}':
+		case ')', ']', '}':
 			depth--
 			if depth == 0 {
 				return i

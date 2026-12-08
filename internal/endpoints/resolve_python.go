@@ -534,7 +534,7 @@ func (py *pyResolver) decide(line, defLine int, handler string, state *pyState) 
 	var evidence, roles []string
 	authenticated, role := false, false
 	for _, gate := range chain {
-		if !py.matcher.re.MatchString(gate.expr) {
+		if !py.matcher.Matches(gate.expr) {
 			continue
 		}
 		authenticated = true
@@ -556,7 +556,7 @@ func (py *pyResolver) decide(line, defLine int, handler string, state *pyState) 
 	}
 	evidence = append(evidence, fmt.Sprintf("%s:%d no gate decorator or dependency on the route", py.file, line))
 	for _, gate := range chain {
-		if !py.matcher.re.MatchString(gate.expr) {
+		if !py.matcher.Matches(gate.expr) {
 			evidence = append(evidence, gate.evidence+" (does not match the gate list)")
 		}
 	}

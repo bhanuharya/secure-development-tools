@@ -287,7 +287,7 @@ func decide(fr *fileResolver, line int, routePath string, routeMW []mwRef, state
 			continue
 		}
 		name := callableName(mw.expr)
-		if !fr.matcher.re.MatchString(name) {
+		if !fr.matcher.Matches(name) {
 			continue
 		}
 		authenticated = true
@@ -312,7 +312,7 @@ func decide(fr *fileResolver, line int, routePath string, routeMW []mwRef, state
 		if !prefixApplies(mw.prefix, routePath) {
 			continue
 		}
-		if !fr.matcher.re.MatchString(callableName(mw.expr)) {
+		if !fr.matcher.Matches(callableName(mw.expr)) {
 			evidence = append(evidence, evidenceLine(mw)+" (does not match the gate list)")
 		}
 	}
