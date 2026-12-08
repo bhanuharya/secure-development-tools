@@ -47,7 +47,11 @@ func TestFinalizeKeepsAdapterArtifactsOnFailure(t *testing.T) {
 func TestFinalizeRemovesStaleEndpointInventory(t *testing.T) {
 	cfg := artifactTestConfig(t)
 	stale := filepath.Join(cfg.Outputs.Directory, "endpoints.json")
+	staleOA := filepath.Join(cfg.Outputs.Directory, "endpoints-openapi.json")
 	if err := os.WriteFile(stale, []byte("{\"routes\":[{\"path\":\"/old\"}]}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staleOA, []byte("{\"openapi\":\"3.0.3\",\"paths\":{}}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	cmd := &cobra.Command{}
@@ -60,5 +64,8 @@ func TestFinalizeRemovesStaleEndpointInventory(t *testing.T) {
 
 	if _, err := os.Stat(stale); !os.IsNotExist(err) {
 		t.Fatalf("stale endpoints.json is still present (stat err=%v)", err)
+	}
+	if _, err := os.Stat(staleOA); !os.IsNotExist(err) {
+		t.Fatalf("stale endpoints-openapi.json is still present (stat err=%v)", err)
 	}
 }

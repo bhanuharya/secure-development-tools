@@ -20,6 +20,7 @@ import (
 // Fact is one engine result: what kind of fact, where, and its metavariables.
 type Fact struct {
 	Kind     string
+	Label    string // optional display label (e.g. "Django (Python)" for unsupported_web)
 	File     string // slash path relative to the scanned root
 	Line     int
 	Column   int // keeps several rules on one line in source order
@@ -197,7 +198,8 @@ func parseFacts(raw []byte, root string) ([]Fact, error) {
 			} `json:"end"`
 			Extra struct {
 				Metadata struct {
-					Fact string `json:"fact"`
+					Fact  string `json:"fact"`
+					Label string `json:"label"`
 				} `json:"metadata"`
 				Metavars map[string]struct {
 					AbstractContent string `json:"abstract_content"`
@@ -229,7 +231,7 @@ func parseFacts(raw []byte, root string) ([]Fact, error) {
 			lines[name] = v.Start.Line
 			spans[name] = [2]int{v.Start.Offset, v.End.Offset}
 		}
-		facts = append(facts, Fact{Kind: kind, File: relFile(root, r.Path), Line: r.Start.Line, Column: r.Start.Col,
+		facts = append(facts, Fact{Kind: kind, Label: r.Extra.Metadata.Label, File: relFile(root, r.Path), Line: r.Start.Line, Column: r.Start.Col,
 			EndLine: r.End.Line, Metavars: mv, MetavarLines: lines, Start: r.Start.Offset, End: r.End.Offset,
 			MetavarSpans: spans})
 	}
