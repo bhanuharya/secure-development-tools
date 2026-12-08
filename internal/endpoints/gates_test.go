@@ -165,3 +165,37 @@ func TestDefaultGatesRejectNonAuthMiddlewares(t *testing.T) {
 		t.Error("explicit endpoints.authGates entry must override built-in exclusion")
 	}
 }
+
+func TestDefaultGatesCredentialSchemes(t *testing.T) {
+	cases := []struct {
+		name string
+		want bool
+	}{
+		// Credential-scheme gates that must match
+		{"VerifyBasic", true},
+		{"CheckBasicAuth", true},
+		{"VerifyBearer", true},
+		{"VerifyDigest", true},
+		{"ValidateApiKey", true},
+		{"CheckAPIKey", true},
+		{"RequireAPIKey", true},
+		{"ValidateApikey", true},
+		{"RequireBasicMiddleware", true},
+		// Non-gates that must stay unmatched
+		{"VerifyEmail", false},
+		{"ValidateInput", false},
+		{"CheckHealth", false},
+		{"VerifyCaptcha", false},
+		{"ValidateBody", false},
+		{"BasicLogger", false},
+		{"ComputeDigest", false},
+		{"ValidateBasicFields", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := defaultGates.Matches(tc.name); got != tc.want {
+				t.Errorf("defaultGates.Matches(%q) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
