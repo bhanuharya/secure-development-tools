@@ -261,6 +261,7 @@ class EndpointRoute:
     service: str = ""
     external: str = ""  # as served, when configuration adds a prefix (Spring context path)
     upstream: str = ""  # who authenticates the route before it reaches the service, when declared
+    roles: tuple[str, ...] = ()
 
     @property
     def key(self) -> str:
@@ -303,6 +304,15 @@ class EndpointsInventory:
         return [r for r in self.routes
                 if r.effective == "public" and r.method in ENDPOINT_STATE_CHANGING
                 and not ENDPOINT_PUBLIC_PATH.search(r.path)]
+
+    def public_routes(self) -> list[EndpointRoute]:
+        """Every route with public protection at the service (all HTTP methods), sorted by path."""
+        return sorted((r for r in self.routes if r.protection == "public"),
+                      key=lambda r: (r.shown, r.method, r.file, r.line))
+
+    def all_routes(self) -> list[EndpointRoute]:
+        """Every route in the inventory, sorted by path."""
+        return sorted(self.routes, key=lambda r: (r.shown, r.method, r.file, r.line))
 
     def upstream_only(self) -> list[EndpointRoute]:
         """Routes public at the service that a declared upstream component authenticates."""
@@ -2048,16 +2058,22 @@ def fix_first_upgrades(report: Report) -> list[list]:
 
 
 # --------------------------------------------------------------------- endpoints
+ENDPOINT_TABLE_CAP = 60
+
+
 def load_endpoints(path: Path) -> EndpointsInventory:
     """Read endpoints.json; an unexpected document is an error, not a partial inventory."""
     doc = json.loads(path.read_text())
     if doc.get("schema") != "sdt-endpoints/v1":
         raise ValueError(f"not an sdt-endpoints/v1 inventory: {path}")
-    routes = [EndpointRoute(str(r.get("method") or ""), str(r.get("path") or ""),
-                            str(r.get("protection") or ""), str(r.get("file") or ""), int(r.get("line") or 0),
-                            str(r.get("service") or ""), str(r.get("externalPath") or ""),
-                            str(r.get("upstreamAuth") or ""))
-              for r in doc.get("routes") or []]
+    routes = []
+    for r in doc.get("routes") or []:
+        raw_roles = r.get("roles") or []
+        roles = tuple(str(role).strip() for role in raw_roles if str(role).strip()) if isinstance(raw_roles, list) else ()
+        routes.append(EndpointRoute(str(r.get("method") or ""), str(r.get("path") or ""),
+                                    str(r.get("protection") or ""), str(r.get("file") or ""), int(r.get("line") or 0),
+                                    str(r.get("service") or ""), str(r.get("externalPath") or ""),
+                                    str(r.get("upstreamAuth") or ""), roles))
     summary = {str(k): int(v) for k, v in (doc.get("summary") or {}).items()}
     if not summary:
         summary = dict(Counter(r.protection for r in routes))
@@ -2070,8 +2086,24 @@ def protection_rows(inv: EndpointsInventory) -> list[list]:
     return rows + [["TOTAL", sum(inv.summary.values())]]
 
 
+def _endpoint_file_line(r: EndpointRoute) -> str:
+    return f"{r.file}:{r.line}" if r.line else r.file
+
+
 def endpoint_rows(routes: list[EndpointRoute]) -> list[list]:
     return [[r.method, r.shown, r.shown_protection, f"{r.file}:{r.line}"] for r in routes]
+
+
+def public_route_rows(routes: list[EndpointRoute]) -> list[list]:
+    return [[r.method, r.shown, _endpoint_file_line(r),
+             f"Authenticated upstream: {r.upstream}" if r.upstream else "-"]
+            for r in routes]
+
+
+def all_route_rows(routes: list[EndpointRoute]) -> list[list]:
+    return [[r.method, r.shown, r.shown_protection, ", ".join(r.roles) if r.roles else "-",
+             _endpoint_file_line(r)]
+            for r in routes]
 
 
 def role_note(count: int) -> str:
@@ -2168,12 +2200,45 @@ def endpoints_section(inv: EndpointsInventory, changes: dict | None = None) -> l
                               f"the service but declared as authenticated upstream ({'; '.join(by)}), so "
                               f"{'it is' if len(upstream) == 1 else 'they are'} not listed. Inside the network "
                               "they are reachable without that check.")))
+    public_all = inv.public_routes()
+    parts.append(para(run("Public routes", bold=True), before=160))
+    parts.append(para(run("Every route with public protection in the service, all HTTP methods included, "
+                          "sorted by path."), before=0))
+    if public_all:
+        parts.append(data_table([("Method", 950), ("Path", 3630), ("File", 3300), ("Upstream Auth", 2200)],
+                                public_route_rows(public_all[:ENDPOINT_TABLE_CAP])))
+        if len(public_all) > ENDPOINT_TABLE_CAP:
+            extra = len(public_all) - ENDPOINT_TABLE_CAP
+            parts.append(para(run(
+                f"Showing the first {ENDPOINT_TABLE_CAP} of {len(public_all)} public routes; "
+                f"{plural(extra, 'more route')} {'is' if extra == 1 else 'are'} in endpoints.json.",
+                size=18, color="4B5563",
+            )))
+    else:
+        parts.append(para(run("None.")))
     parts.append(para(run("Sensitive routes", bold=True), before=160))
     parts.append(para(run("Routes whose path matches the default sensitive list (administration, internal, "
                           "roles, money movement, credentials) and that no role already protects, public "
                           "first."), before=0))
     parts += sensitive_block(inv)
     parts += endpoint_changes_block(changes)
+    routes_all = inv.all_routes()
+    parts.append(para(run("All routes", bold=True), before=160))
+    parts.append(para(run("Every route discovered by the endpoints adapter, sorted by path."), before=0))
+    if routes_all:
+        parts.append(data_table([("Method", 850), ("Path", 3130), ("Protection", 1500), ("Roles", 1600),
+                                 ("File", 3000)],
+                                all_route_rows(routes_all[:ENDPOINT_TABLE_CAP])))
+        if len(routes_all) > ENDPOINT_TABLE_CAP:
+            extra = len(routes_all) - ENDPOINT_TABLE_CAP
+            parts.append(para(run(
+                f"Showing the first {ENDPOINT_TABLE_CAP} of {len(routes_all)} routes; "
+                f"{plural(extra, 'more route')} {'is' if extra == 1 else 'are'} in out/sdt/endpoints.json "
+                "and out/sdt/endpoints-openapi.json in the build artifacts.",
+                size=18, color="4B5563",
+            )))
+    else:
+        parts.append(para(run("None.")))
     return parts
 
 
