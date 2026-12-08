@@ -2,6 +2,11 @@
 
 ## 2026-12-08
 
+- Report (Endpoints): added a **Public routes** table (every public route across all HTTP methods including GET,
+  sorted by path, with any upstream-auth note, capped at 60 rows with overflow in `endpoints.json`) and a closing
+  **All routes** table (Method, Path, Protection, Roles, File:line, capped at 60 rows with overflow pointing to
+  `out/sdt/endpoints.json` and `out/sdt/endpoints-openapi.json` in the build artifacts) to `4. Endpoints`, while
+  keeping existing tables and wording unchanged.
 - Report (AI Change Review / AI Code Review): the Word report now carries every item from `ai-change-review.json`
   in an **All items** table inside the AI Change Review (or AI Code Review) section, sorted by severity, sensitive
   data, and access control, while keeping the top-5 summary on the cover and in the Pull Request section. Skipped
