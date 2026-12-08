@@ -64,6 +64,7 @@ func TestGoldenInventories(t *testing.T) {
 			if !reflect.DeepEqual(got.Routes, want.Routes) ||
 				!reflect.DeepEqual(got.Summary, want.Summary) ||
 				!reflect.DeepEqual(got.Unresolved, want.Unresolved) ||
+				!reflect.DeepEqual(got.Unsupported, want.Unsupported) ||
 				got.Schema != want.Schema || got.Root != want.Root {
 				g, _ := json.MarshalIndent(got, "", "  ")
 				w, _ := json.MarshalIndent(want, "", "  ")

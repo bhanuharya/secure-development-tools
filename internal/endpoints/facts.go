@@ -29,6 +29,11 @@ type Fact struct {
 	// span starts at a preceding annotation still reports the annotation's own
 	// line, which is what evidence must name.
 	MetavarLines map[string]int
+	// Start and End are the match's byte offsets in the file, and MetavarSpans each
+	// metavariable's [start, end) offsets: a resolver reads argument text from the source
+	// (Opengrep's abstract content drops path separators) and nests chained calls by them.
+	Start, End   int
+	MetavarSpans map[string][2]int
 }
 
 // factRulesDir resolves rules/endpoint-facts: $SDT_HOME, then the checkout
@@ -182,11 +187,13 @@ func parseFacts(raw []byte, root string) ([]Fact, error) {
 			CheckID string `json:"check_id"`
 			Path    string `json:"path"`
 			Start   struct {
-				Line int `json:"line"`
-				Col  int `json:"col"`
+				Line   int `json:"line"`
+				Col    int `json:"col"`
+				Offset int `json:"offset"`
 			} `json:"start"`
 			End struct {
-				Line int `json:"line"`
+				Line   int `json:"line"`
+				Offset int `json:"offset"`
 			} `json:"end"`
 			Extra struct {
 				Metadata struct {
@@ -195,8 +202,12 @@ func parseFacts(raw []byte, root string) ([]Fact, error) {
 				Metavars map[string]struct {
 					AbstractContent string `json:"abstract_content"`
 					Start           struct {
-						Line int `json:"line"`
+						Line   int `json:"line"`
+						Offset int `json:"offset"`
 					} `json:"start"`
+					End struct {
+						Offset int `json:"offset"`
+					} `json:"end"`
 				} `json:"metavars"`
 			} `json:"extra"`
 		} `json:"results"`
@@ -212,11 +223,15 @@ func parseFacts(raw []byte, root string) ([]Fact, error) {
 		}
 		mv := make(map[string]string, len(r.Extra.Metavars))
 		lines := make(map[string]int, len(r.Extra.Metavars))
+		spans := make(map[string][2]int, len(r.Extra.Metavars))
 		for name, v := range r.Extra.Metavars {
 			mv[name] = v.AbstractContent
 			lines[name] = v.Start.Line
+			spans[name] = [2]int{v.Start.Offset, v.End.Offset}
 		}
-		facts = append(facts, Fact{Kind: kind, File: relFile(root, r.Path), Line: r.Start.Line, Column: r.Start.Col, EndLine: r.End.Line, Metavars: mv, MetavarLines: lines})
+		facts = append(facts, Fact{Kind: kind, File: relFile(root, r.Path), Line: r.Start.Line, Column: r.Start.Col,
+			EndLine: r.End.Line, Metavars: mv, MetavarLines: lines, Start: r.Start.Offset, End: r.End.Offset,
+			MetavarSpans: spans})
 	}
 	return facts, nil
 }
@@ -259,13 +274,16 @@ func Build(ctx context.Context, dir string, cfg config.EndpointsCfg) (*Inventory
 	if err != nil {
 		return nil, cost, err
 	}
-	routes, unresolved := resolveFacts(facts, absDir, newGateMatcher(cfg.AuthGates))
+	routes, unresolved, unsupported := resolveFacts(facts, absDir, newGateMatcher(cfg.AuthGates))
 	routes, baseNotes := applyBasePaths(absDir, routes)
 	unresolved = append(unresolved, baseNotes...)
 	decls, declNotes := upstreamDecls(absDir, cfg)
 	routes = applyUpstreamAuth(routes, decls)
 	unresolved = append(unresolved, declNotes...)
 	routes = sanitizeRoutes(routes)
+	if routes == nil {
+		routes = []Route{} // "routes": [] like the CLI writes, also when only unsupported frameworks were found
+	}
 	unresolved = sanitizeStrings(unresolved)
 	sort.Slice(routes, func(i, j int) bool {
 		a, b := routes[i], routes[j]
@@ -282,10 +300,11 @@ func Build(ctx context.Context, dir string, cfg config.EndpointsCfg) (*Inventory
 		summary[string(r.Protection)]++
 	}
 	return &Inventory{
-		Schema:     Schema,
-		Root:       ".",
-		Routes:     routes,
-		Summary:    summary,
-		Unresolved: unresolved,
+		Schema:      Schema,
+		Root:        ".",
+		Routes:      routes,
+		Summary:     summary,
+		Unresolved:  unresolved,
+		Unsupported: sanitizeStrings(unsupported),
 	}, cost, nil
 }

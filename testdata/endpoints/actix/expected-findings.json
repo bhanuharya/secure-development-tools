@@ -1,0 +1,20 @@
+[
+  {
+    "rule": "scp.endpoints.sensitive-route-without-role",
+    "file": "src/main.rs",
+    "line": 22,
+    "endpoint": "DELETE /admin/users/{id}"
+  },
+  {
+    "rule": "scp.endpoints.sensitive-route-without-role",
+    "file": "src/main.rs",
+    "line": 23,
+    "endpoint": "GET /admin/reports"
+  },
+  {
+    "rule": "scp.endpoints.sensitive-route-public",
+    "file": "src/routes.rs",
+    "line": 17,
+    "endpoint": "POST /public/transfer"
+  }
+]

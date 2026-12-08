@@ -218,6 +218,10 @@ class SecretRow:
     status: str = "Open"
     match: str = ""  # the scanner's redacted match: the variable name, never the value (for its priority)
     value_id: str = ""  # keyed digest of the value, only comparable within this run (see tag_secret_values)
+    # A history-only secret still in the checkout because its file was renamed (a rename adds no
+    # line, so a history scan reports only the old path): where it is now.
+    now_path: str = ""
+    now_line: int = 0
 
 
 @dataclass
@@ -928,7 +932,17 @@ class SecretGroup:
     matches: set = field(default_factory=set)  # redacted matches (names, no values)
     value_ids: set = field(default_factory=set)  # keyed digests of the values (SecretRow.value_id)
     real_copy: str = ""  # a file outside tests, examples and documentation with the same value
+    first_paths: set = field(default_factory=set)  # earlier names of a renamed file (SecretRow.now_path)
     priority: sdt_priority.Priority | None = None
+
+    @property
+    def renamed(self) -> str:
+        return f" (renamed from {_short(self.first_paths, 2)})" if self.first_paths else ""
+
+    @property
+    def place(self) -> str:
+        """The file, and for a renamed one the names the history scan reported."""
+        return self.path + self.renamed
 
     @property
     def where(self) -> str:
@@ -958,9 +972,14 @@ def group_secrets(rows: list[SecretRow], ctx: sdt_priority.Context | None = None
     groups: "OrderedDict[tuple, SecretGroup]" = OrderedDict()
     for r in rows:
         kind = "gcp-api-key" if GOOGLE_KEY.search(r.kind) else r.kind
-        group = groups.setdefault((kind, r.path), SecretGroup(kind, r.path))
+        path = r.now_path or r.path  # a moved secret is acted on where it is now
+        group = groups.setdefault((kind, path), SecretGroup(kind, path))
         group.count += 1
-        if r.line:
+        if r.now_path:
+            group.first_paths.add(r.path)
+        if r.now_path and r.now_line:
+            group.lines.add(r.now_line)
+        elif r.line:
             group.lines.add(r.line)
         if r.commit:
             group.commits.add(r.commit)
@@ -972,10 +991,16 @@ def group_secrets(rows: list[SecretRow], ctx: sdt_priority.Context | None = None
             group.value_ids.add(r.value_id)
         group.severity = r.severity if group.count == 1 else _worse(group.severity, r.severity)
         group.client_key = kind == "gcp-api-key" and bool(FIREBASE_FILE.search(r.path or ""))
-    real = [g for g in groups.values() if g.value_ids and sdt_priority.place(g.path) != "not shipped"]
+    # A value also found in a file that is not a test, example or documentation, now or in history.
+    # Rows, not groups: a configuration file renamed into an example keeps its first path here.
+    real: dict[str, str] = {}
+    for r in rows:
+        if r.value_id and sdt_priority.place(r.path) != "not shipped":
+            real.setdefault(r.value_id, r.path)
     for group in groups.values():
         if group.value_ids and sdt_priority.place(group.path) == "not shipped":
-            group.real_copy = next((g.path for g in real if g.value_ids & group.value_ids), "")
+            group.real_copy = next((real[v] for v in sorted(group.value_ids)
+                                    if v in real and real[v] != group.path), "")
         group.priority = sdt_priority.secret(group.kind, [group.path], group.client_key, ctx or sdt_priority.Context(),
                                              sorted(group.matches), group.real_copy)
     return sorted(groups.values(), key=lambda g: (g.priority.rank, g.client_key, "Current code" not in g.places,
@@ -1018,13 +1043,99 @@ def _source_lines(src_root: Path, path: str, commit: str, cache: dict) -> list[s
     return cache[key]
 
 
+def _holds(text: str, value: str) -> bool:
+    """Whether the line holds the value as a whole token, not inside a longer word."""
+    start = 0
+    while (at := text.find(value, start)) >= 0:
+        before = text[at - 1] if at else ""
+        after = text[at + len(value)] if at + len(value) < len(text) else ""
+        if not (before.isalnum() or before == "_") and not (after.isalnum() or after == "_"):
+            return True
+        start = at + 1
+    return False
+
+
+def _names(src_root: Path, path: str, cache: dict) -> set[str]:
+    """Every name the file at `path` had in the history of the checkout (git log --follow)."""
+    if path not in cache:
+        names = {path}
+        try:
+            done = subprocess.run(["git", "-C", str(src_root), "log", "--follow", "-M", "--name-only", "--format=",
+                                   "--", path], capture_output=True, timeout=30)
+            if done.returncode == 0:
+                names |= {n for n in done.stdout.decode("utf-8", "replace").splitlines() if n}
+        except (OSError, subprocess.SubprocessError):
+            pass
+        cache[path] = names
+    return cache[path]
+
+
+def locate_moved_secrets(rows: list[SecretRow], src_root: Path | None) -> None:
+    """A history scan reports a secret where a commit added its line. Renaming a file adds no line,
+    so a secret in a renamed file shows as "Git history only" at the old name although the checkout
+    still holds it. For each history-only row, look for its value in the checkout's tracked files
+    (git grep, values on stdin). A file that holds it, that no current-code row already covers and
+    whose earlier names include the row's path makes the row current code there (now_path,
+    now_line). A copy under an unrelated name is left alone: a history scan reports a copy where
+    it was added. Values stay in memory only. Safe to call more than once."""
+    if src_root is None:
+        return
+    cache: dict = {}
+    names: dict = {}
+
+    def value_of(row: SecretRow) -> str:
+        if not row.match or row.line < 1 or not row.path:
+            return ""
+        lines = _source_lines(src_root, row.path, row.commit, cache)
+        value = _secret_value(lines[row.line - 1], row.match) if row.line <= len(lines) else ""
+        return value if len(value) >= 6 and not PLACEHOLDER.search(value) else ""
+
+    wanted: dict[str, list[SecretRow]] = {}
+    for row in rows:
+        if row.where == "Git history only" and not row.now_path:
+            value = value_of(row)
+            if value and "\n" not in value:
+                wanted.setdefault(value, []).append(row)
+    if not wanted:
+        return
+    try:
+        done = subprocess.run(["git", "-C", str(src_root), "grep", "-z", "-n", "-I", "--no-color", "-F", "-f", "-"],
+                              input="\n".join(wanted).encode(), capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return
+    if done.returncode not in (0, 1):  # 1: no line matched
+        return
+    covered = set()  # (path, value) of the current-code rows: that place is already listed
+    for row in rows:
+        if row.where == "Current code" and (value := value_of(row)):
+            covered.add((row.now_path or row.path, value))
+    places: dict[str, list[tuple[str, int]]] = {}
+    for hit in done.stdout.decode("utf-8", "replace").split("\n"):
+        parts = hit.split("\0", 2)
+        if len(parts) != 3 or not parts[1].isdigit():
+            continue
+        path, line, text = parts[0], int(parts[1]), parts[2]
+        for value in wanted:
+            if _holds(text, value) and (path, value) not in covered:
+                places.setdefault(value, []).append((path, line))
+    for value, found in places.items():
+        for path, line in sorted(found):
+            for row in wanted[value]:
+                if row.where == "Git history only" and row.path in _names(src_root, path, names):
+                    row.where = "Current code"
+                    row.now_line = line
+                    row.now_path = path if path != row.path else ""
+
+
 def tag_secret_values(rows: list[SecretRow], src_root: Path | None) -> None:
     """Give each secret row a digest of its value, read from the checkout or from the commit the
     scanner reported, so group_secrets() can tell an example file that holds a real credential
     (the same value as a configuration file, now or in history) from one with a made-up value.
-    The value itself is never stored. Placeholders get no digest. Safe to call more than once."""
+    The value itself is never stored. Placeholders get no digest. Also finds history-only secrets
+    still in the checkout under another path (locate_moved_secrets). Safe to call more than once."""
     if src_root is None:
         return
+    locate_moved_secrets(rows, src_root)
     cache: dict = {}
     for row in rows:
         if row.value_id or not row.match or row.line < 1 or not row.path:
@@ -1740,7 +1851,7 @@ def fix_first_actions(report: Report) -> list[FixFirstAction]:
                 klass="C1",
                 impact="Secret leak",
                 action_scope=f"{_ensure_period(g.action)} Secret: {g.kind} ({g.where.lower()}).",
-                where=f"{g.path}:{_short(g.lines, 3)}" if g.path else "-",
+                where=f"{g.path}:{_short(g.lines, 3)}{g.renamed}" if g.path else "-",
                 why=g.priority.why,
                 path=g.path,
                 size=g.count,
@@ -2603,11 +2714,14 @@ def body(report: Report, src_root: Path | None, logo: str = "") -> tuple[str, Li
 
         def secret_cell(g: SecretGroup):
             if not (bitbucket and g.path):
-                return g.path or "-"
+                return g.place or "-"
             # History-only secrets: open the file in the commit where the secret was found.
             commit = sorted(g.commits)[0] if g.places == {"Git history only"} and g.commits else ""
             url = code_url(report.source_base, g.path, sorted(g.lines)[:1], commit)
-            return (g.path, link_run(g.path, links.rid(url), 18))
+            linked = link_run(g.path, links.rid(url), 18)
+            if g.first_paths:
+                linked += run(g.renamed, size=18)
+            return (g.place, linked)
 
         parts.append(para(run(f"{plural(len(report.secrets), 'report')} from gitleaks and SonarQube, grouped by secret type "
                               f"and file into {plural(len(groups), 'place')}. Values are never printed. Most urgent "

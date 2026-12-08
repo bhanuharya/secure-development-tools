@@ -1,0 +1,171 @@
+{
+  "root": ".",
+  "routes": [
+    {
+      "confidence": "high",
+      "evidence": [
+        "src/main.rs:21 middleware HttpAuthentication::bearer(...) on scope /admin"
+      ],
+      "file": "src/main.rs",
+      "framework": "actix",
+      "handler": "routes::reports",
+      "line": 23,
+      "method": "GET",
+      "path": "/admin/reports",
+      "protection": "authenticated",
+      "service": "."
+    },
+    {
+      "confidence": "high",
+      "evidence": [
+        "src/main.rs:21 middleware HttpAuthentication::bearer(...) on scope /admin"
+      ],
+      "file": "src/main.rs",
+      "framework": "actix",
+      "handler": "routes::delete_user",
+      "line": 22,
+      "method": "DELETE",
+      "path": "/admin/users/{id}",
+      "protection": "authenticated",
+      "service": "."
+    },
+    {
+      "confidence": "high",
+      "evidence": [
+        "src/routes.rs:9 middleware auth::require_login (from_fn) on scope /api"
+      ],
+      "file": "src/routes.rs",
+      "framework": "actix",
+      "handler": "create_order",
+      "line": 10,
+      "method": "POST",
+      "path": "/api/orders",
+      "protection": "authenticated",
+      "service": "."
+    },
+    {
+      "confidence": "high",
+      "evidence": [
+        "src/routes.rs:9 middleware auth::require_login (from_fn) on scope /api"
+      ],
+      "file": "src/routes.rs",
+      "framework": "actix",
+      "handler": "get_order",
+      "line": 11,
+      "method": "GET",
+      "path": "/api/orders/{id}",
+      "protection": "authenticated",
+      "service": "."
+    },
+    {
+      "confidence": "high",
+      "evidence": [
+        "src/routes.rs:12 middleware auth::require_role (from_fn) on scope /api/staff",
+        "src/routes.rs:9 middleware auth::require_login (from_fn) on scope /api"
+      ],
+      "file": "src/routes.rs",
+      "framework": "actix",
+      "handler": "refund",
+      "line": 12,
+      "method": "POST",
+      "path": "/api/staff/refunds",
+      "protection": "role",
+      "service": "."
+    },
+    {
+      "confidence": "high",
+      "evidence": [
+        "src/main.rs:6 no gate middleware on the route",
+        "src/main.rs:16 middleware Logger::default(...) on the application (does not match the gate list)"
+      ],
+      "file": "src/main.rs",
+      "framework": "actix",
+      "handler": "health",
+      "line": 6,
+      "method": "GET",
+      "path": "/health",
+      "protection": "public",
+      "service": "."
+    },
+    {
+      "confidence": "low",
+      "evidence": [
+        "src/routes.rs:30 handler legacy_import has a route attribute, and no .service call registers it"
+      ],
+      "file": "src/routes.rs",
+      "framework": "actix",
+      "handler": "legacy_import",
+      "line": 30,
+      "method": "POST",
+      "path": "/legacy/import",
+      "protection": "unknown",
+      "service": "."
+    },
+    {
+      "confidence": "high",
+      "evidence": [
+        "src/routes.rs:16 no gate middleware on the route",
+        "src/main.rs:16 middleware Logger::default(...) on the application (does not match the gate list)"
+      ],
+      "file": "src/routes.rs",
+      "framework": "actix",
+      "handler": "prices",
+      "line": 16,
+      "method": "GET",
+      "path": "/public/prices",
+      "protection": "public",
+      "service": "."
+    },
+    {
+      "confidence": "high",
+      "evidence": [
+        "src/routes.rs:18 no gate middleware on the route",
+        "src/main.rs:16 middleware Logger::default(...) on the application (does not match the gate list)"
+      ],
+      "file": "src/routes.rs",
+      "framework": "actix",
+      "handler": "quotes",
+      "line": 18,
+      "method": "ANY",
+      "path": "/public/quotes",
+      "protection": "public",
+      "service": "."
+    },
+    {
+      "confidence": "high",
+      "evidence": [
+        "src/routes.rs:17 no gate middleware on the route",
+        "src/main.rs:16 middleware Logger::default(...) on the application (does not match the gate list)"
+      ],
+      "file": "src/routes.rs",
+      "framework": "actix",
+      "handler": "transfer",
+      "line": 17,
+      "method": "POST",
+      "path": "/public/transfer",
+      "protection": "public",
+      "service": "."
+    },
+    {
+      "confidence": "medium",
+      "evidence": [
+        "src/routes.rs:25 handler upload takes auth: BearerAuth, an authentication extractor"
+      ],
+      "file": "src/routes.rs",
+      "framework": "actix",
+      "handler": "upload",
+      "line": 24,
+      "method": "POST",
+      "path": "/upload",
+      "protection": "authenticated",
+      "service": "."
+    }
+  ],
+  "schema": "sdt-endpoints/v1",
+  "summary": {
+    "authenticated": 5,
+    "public": 4,
+    "role": 1,
+    "unknown": 1
+  }
+}

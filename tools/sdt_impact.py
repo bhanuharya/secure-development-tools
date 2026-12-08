@@ -263,6 +263,7 @@ RULES: dict[str, RuleEntry] = {
     "scp.rust.http.client-ip-from-forwarded-header": ("C3", "Defence in depth", "medium", True),
     "scp.rust.jwt.claims-read-without-signature-check": ("C1", "Authentication bypass", "medium", True),
     "scp.rust.jwt.expiry-not-required": ("C3", "Defence in depth", "high", True),
+    "scp.rust.jwt.audience-not-checked": ("C3", "Defence in depth", "high", True),
 
     # YAML, Spring config, gateways and infrastructure
     "scp.generic.nginx.sensitive-location-proxied": ("C1", "Authentication bypass", "high", True),
