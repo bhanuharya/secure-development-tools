@@ -64,10 +64,16 @@ Word report show `externalPath` when there is one.
 
 ## Changes between scans
 
-The Word report's Endpoints section ends with **Changes since previous scan** when the
-previous report's state (`report-state.json`, kept by the Jenkins integration) is available.
+The Word report's Endpoints section lists route counts per protection,
+**Public state-changing routes**, **Public routes** (every public route across
+all HTTP methods, sorted by path, capped at 60 rows with the rest in
+`endpoints.json`), **Sensitive routes**, **Changes since previous scan** (when
+the previous report's state `report-state.json`, kept by the Jenkins
+integration, is available), and a closing **All routes** table (every route
+with Method, Path, Protection, Roles, and File:line, capped at 60 rows with the
+rest in `out/sdt/endpoints.json` and `out/sdt/endpoints-openapi.json`).
 The state records each route's service, method, path, protection and `file:line`; no code.
-The section counts new routes, routes with weaker protection (for example `role` to
+The changes block counts new routes, routes with weaker protection (for example `role` to
 `authenticated`, or anything to `public`) and removed routes, and lists the new public or
 unknown routes and the weaker ones. A route that became `unknown` is only counted: the tool
 lost certainty, which often comes from a newer SDT version rather than from the code.
@@ -309,8 +315,10 @@ and gains `upstreamAuth` plus an evidence line naming the declaration. The
 convention findings judge it as `authenticated`: no "public" finding, but
 "sensitive route accepts any authenticated user" still applies when the service
 checks roles elsewhere. The Word report leaves such routes out of the public
-list and says how many were declared. A declaration silences findings, so review
-changes to this file like any other security configuration.
+state-changing list (saying how many were declared), and still shows them with
+their upstream-auth note in **Public routes** and **All routes**. A declaration
+silences findings, so review changes to this file like any other security
+configuration.
 
 ### Security invariants (`.secure-dev/invariants.yaml`)
 
