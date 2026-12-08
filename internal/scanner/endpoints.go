@@ -79,12 +79,22 @@ func (a *EndpointsAdapter) Parse(toolVersion string, root string, stdout []byte,
 	if err := endpoints.WriteJSON(&inventory, report.Inventory); err != nil {
 		return ParseResult{Health: HealthMalformed, Diagnostics: []string{fmt.Sprintf("render endpoints.json: %v", err)}}
 	}
+	var openapi bytes.Buffer
+	if err := endpoints.WriteOpenAPI(&openapi, report.Inventory); err != nil {
+		return ParseResult{Health: HealthMalformed, Diagnostics: []string{fmt.Sprintf("render endpoints-openapi.json: %v", err)}}
+	}
 	return ParseResult{
 		Findings: report.Findings,
 		Health:   HealthCompleted,
-		Artifacts: []Artifact{{
-			Name: "endpoints.json", Data: inventory.Bytes(),
-			MediaType: "application/json", Schema: endpoints.Schema,
-		}},
+		Artifacts: []Artifact{
+			{
+				Name: "endpoints.json", Data: inventory.Bytes(),
+				MediaType: "application/json", Schema: endpoints.Schema,
+			},
+			{
+				Name: "endpoints-openapi.json", Data: openapi.Bytes(),
+				MediaType: "application/json", Schema: "openapi-3.0.3",
+			},
+		},
 	}
 }

@@ -28,10 +28,11 @@ func resolveFacts(facts []Fact, root string, gates *gateMatcher) ([]Route, []str
 	springRoutes, springUnresolved := resolveSpring(facts, root)
 	jsRoutes, jsUnresolved := resolveJS(facts, root, gates)
 	pyRoutes, pyUnresolved := resolvePython(facts, root, gates)
-	rsRoutes, rsUnresolved, unsupported := resolveRust(facts, root, gates)
+	rsRoutes, rsUnresolved, rsUnsupported := resolveRust(facts, root, gates)
 	routes := append(append(append(append(goRoutes, springRoutes...), jsRoutes...), pyRoutes...), rsRoutes...)
 	unresolved := append(append(append(append(goUnresolved, springUnresolved...), jsUnresolved...), pyUnresolved...),
 		rsUnresolved...)
+	unsupported := mergeUnsupportedLines(rsUnsupported, collectUnsupported(facts))
 	return routes, unresolved, unsupported
 }
 

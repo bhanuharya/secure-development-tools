@@ -233,6 +233,9 @@ class DependencyRow:
     advisories: dict = field(default_factory=dict)  # advisory id -> severity
     reachable: str = "Unknown"
     status: str = "Open"
+    dev: bool = False
+    relationship: str = ""  # "root" | "direct" | "indirect" | ""
+    cvss: float | None = None
     priority: sdt_priority.Priority | None = None  # set by prioritize()
 
     @property
@@ -570,6 +573,7 @@ def from_findings(doc: dict, src_root: Path | None = None) -> dict:
                                      match=evidence))
         elif artifact.get("package"):
             key = (artifact["package"], artifact.get("installedVersion", ""), artifact.get("target", path))
+            is_new = key not in packages
             row = packages.setdefault(key, DependencyRow(*key))
             row.advisories[rule_id] = _worse(row.advisories.get(rule_id, "Info"), severity)
             fixed = artifact.get("fixedVersion") or (f.get("remediation") or {}).get("fixedVersion")
@@ -577,6 +581,15 @@ def from_findings(doc: dict, src_root: Path | None = None) -> dict:
                 row.fixed[rule_id] = str(fixed)
             state = str((f.get("reachability") or {}).get("state") or "")
             row.reachable = {"reachable": "Yes", "unreachable": "No"}.get(state, row.reachable)
+            is_dev = bool(metadata.get("devDependency"))
+            row.dev = is_dev if is_new else (row.dev and is_dev)
+            rel = str(metadata.get("dependencyRelationship") or "").strip().lower()
+            rel_rank = {"": 0, "indirect": 1, "direct": 2, "root": 3}
+            if rel_rank.get(rel, 0) > rel_rank.get(row.relationship, 0):
+                row.relationship = rel
+            raw_cvss = metadata.get("cvssScore")
+            if isinstance(raw_cvss, (int, float)) and raw_cvss > 0:
+                row.cvss = max(row.cvss, float(raw_cvss)) if row.cvss is not None else float(raw_cvss)
         elif what == "misconfiguration" or adapter.startswith("trivy"):
             config.append(ConfigRow(rule_id, path or str(artifact.get("target") or ""), line, message, severity))
         else:
@@ -920,6 +933,12 @@ def consolidate(rows: list[DependencyRow]) -> list[DependencyRow]:
         for advisory, severity in row.advisories.items():
             target.advisories[advisory] = _worse(target.advisories.get(advisory, "Info"), severity)
         target.fixed.update(row.fixed)
+        target.dev = target.dev and row.dev
+        rel_rank = {"": 0, "indirect": 1, "direct": 2, "root": 3}
+        if rel_rank.get(row.relationship, 0) > rel_rank.get(target.relationship, 0):
+            target.relationship = row.relationship
+        if row.cvss is not None:
+            target.cvss = max(target.cvss, row.cvss) if target.cvss is not None else row.cvss
     return list(merged.values())
 
 
@@ -1287,7 +1306,7 @@ def prioritize(report: Report, src_root: Path | None = None) -> None:
     for r in report.dependencies:
         hits = sdt_upgrades.package_kev_hits(r, kev_set)
         r.priority = sdt_priority.dependency(r.severity, r.reachable, r.manifest, ctx,
-                                             known_exploited=bool(hits), kev_ids=hits)
+                                             known_exploited=bool(hits), kev_ids=hits, dev=r.dev)
     report.dependencies.sort(key=lambda r: (r.priority.rank, SEVERITY_ORDER.index(r.severity), r.package, r.installed))
     root = src_root if src_root is not None else report.src_root
     tag_secret_values(report.secrets, root)

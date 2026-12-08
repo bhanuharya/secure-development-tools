@@ -41,7 +41,7 @@ func TestEndpointsAdapterPlansInProcess(t *testing.T) {
 	if len(parsed.Findings) != 1 || parsed.Findings[0].Rule.ID != endpoints.RuleSensitiveRoutePublic {
 		t.Fatalf("findings = %+v", parsed.Findings)
 	}
-	if len(parsed.Artifacts) != 1 || parsed.Artifacts[0].Name != "endpoints.json" {
+	if len(parsed.Artifacts) != 2 || parsed.Artifacts[0].Name != "endpoints.json" || parsed.Artifacts[1].Name != "endpoints-openapi.json" {
 		t.Fatalf("artifacts = %+v", parsed.Artifacts)
 	}
 	var inventory endpoints.Inventory
@@ -50,6 +50,13 @@ func TestEndpointsAdapterPlansInProcess(t *testing.T) {
 	}
 	if inventory.Schema != endpoints.Schema || len(inventory.Routes) != 7 {
 		t.Fatalf("inventory = %s with %d routes", inventory.Schema, len(inventory.Routes))
+	}
+	var openapi map[string]any
+	if err := json.Unmarshal(parsed.Artifacts[1].Data, &openapi); err != nil {
+		t.Fatalf("endpoints-openapi.json: %v", err)
+	}
+	if openapi["openapi"] != "3.0.3" {
+		t.Fatalf("endpoints-openapi.json openapi = %v, want 3.0.3", openapi["openapi"])
 	}
 }
 

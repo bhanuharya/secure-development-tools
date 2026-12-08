@@ -45,6 +45,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sdt_code_context  # noqa: E402  (endpoints.json routes and 1-hop local callee context)
 import sdt_to_docx  # noqa: E402  (same findings, same order as the report)
 
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -259,6 +260,40 @@ def evidence_context(src_root: Path | None, evidence: list[str], withheld: set |
     return "\n\nEvidence the scanner used:\n" + redact("\n\n".join(blocks)) if blocks else ""
 
 
+NUMBERED_LINE = re.compile(r"^[> ]\s*(\d+)  (.*)$")
+
+
+def route_and_callee_context(src_root: Path | None, occurrence: sdt_to_docx.Occurrence, code: str,
+                             routes_by_file: dict[str, list[dict]] | None = None, *,
+                             credential: bool = False, withheld: set | None = None) -> str:
+    """Extra context for Codex triage: resolved HTTP routes in this file (from endpoints.json)
+    plus up to MAX_CALLEE_SNIPPETS 1-hop local helper definitions referenced by the shown snippet
+    (outside the already-shown lines). Skips callees on credential rules, which judge the literal."""
+    sections: list[str] = []
+    routes_block = sdt_code_context.format_routes_context(occurrence.path, routes_by_file, withheld=withheld)
+    if routes_block:
+        sections.append(routes_block)
+    if src_root and not credential and code:
+        raw_lines: list[str] = []
+        shown_numbers: list[int] = []
+        for ln in code.splitlines():
+            m = NUMBERED_LINE.match(ln)
+            if m:
+                shown_numbers.append(int(m.group(1)) - 1)
+                raw_lines.append(m.group(2))
+        skip_span = (min(shown_numbers), max(shown_numbers)) if shown_numbers else None
+        callees = sdt_code_context.collect_callee_context_for_lines(
+            src_root, occurrence.path, raw_lines,
+            skip_same_file_lines=skip_span, withheld=withheld,
+        )
+        callees_block = sdt_code_context.format_callees_context(
+            callees, header="1-hop local helper definitions referenced by this code:",
+        )
+        if callees_block:
+            sections.append(callees_block)
+    return ("\n\n" + "\n\n".join(sections)) if sections else ""
+
+
 def sanitise_review(item: dict, path: str = "", withheld: set | None = None) -> dict:
     """Redact fresh and remembered advice alike, preserving snippet layout and legacy fields.
     `withheld` holds values an excerpt removed: they are removed from the answer too, even when
@@ -453,18 +488,23 @@ def run_codex(codex: str, model: str, prompt: str, timeout: float, response_sche
         return json.loads(answer.read_text())
 
 
-def collect_reviews(group, src_root, model, max_per_rule, memory, report, evidence) -> tuple[list, dict, dict, dict]:
-    """Collect unanswered occurrences; the memory identity includes the scanner's evidence code.
-    `withheld` keeps each memory key's removed values, to scrub the model's answer too."""
+def collect_reviews(group, src_root, model, max_per_rule, memory, report, evidence,
+                    routes_by_file: dict[str, list[dict]] | None = None) -> tuple[list, dict, dict, dict]:
+    """Collect unanswered occurrences; the memory identity includes scanner evidence, routes,
+    and 1-hop callee context. `withheld` keeps each memory key's removed values, to scrub the
+    model's answer too."""
     items, keys, shown, considered, withheld = [], {}, {}, 0, {}
+    is_cred = bool(CREDENTIAL_RULE.search(group.rule))
     for occurrence in group.occurrences:
         hidden: set = set()
-        code = context(src_root, occurrence, bool(CREDENTIAL_RULE.search(group.rule)), hidden)
+        code = context(src_root, occurrence, is_cred, hidden)
         if not code:
             continue
         considered += 1
         location = (sdt_to_docx.external_id(group.rule), occurrence.path, occurrence.line)
         code += evidence_context(src_root, evidence.get(location, []), hidden)
+        code += route_and_callee_context(src_root, occurrence, code, routes_by_file,
+                                         credential=is_cred, withheld=hidden)
         key = memory_key(model, group.rule, occurrence.path, code)
         withheld[key] = hidden
         if isinstance(memory.get(key), dict):
@@ -529,7 +569,7 @@ class _Run:
 
 
 def review_group(group, run: _Run, src_root, codex, model, call, per_call_timeout, max_per_rule, memory,
-                 evidence, confirm) -> tuple[dict, dict, set]:
+                 evidence, confirm, routes_by_file: dict[str, list[dict]] | None = None) -> tuple[dict, dict, set]:
     """Review one rule. Returns its part of the report, the memory entries it added or
     changed, and the values it withheld. ``memory`` is only read: rules run side by side."""
     part = {"calls": 0, "failed_calls": 0, "remembered": 0, "results": []}
@@ -539,7 +579,8 @@ def review_group(group, run: _Run, src_root, codex, model, call, per_call_timeou
         run.stop("time budget spent")
         return part, {}, set()
     local = dict(memory)
-    items, keys, shown, withheld = collect_reviews(group, src_root, model, max_per_rule, local, part, evidence)
+    items, keys, shown, withheld = collect_reviews(group, src_root, model, max_per_rule, local, part,
+                                                   evidence, routes_by_file)
     hidden = set().union(*withheld.values())
     for offset in range(0, len(items), MAX_PER_CALL):
         if run.stopped:
@@ -585,7 +626,8 @@ def triage(groups: list[sdt_to_docx.Group], src_root: Path | None, codex: str, m
            per_call_timeout: float, budget: float, max_rules: int, max_per_rule: int, max_failures: int,
            max_per_endpoint_rule: int = DEFAULT_MAX_PER_ENDPOINT_RULE,
            call=run_codex, clock=time.monotonic, memory: dict | None = None, confirm: bool = False,
-           findings: dict | None = None, parallel: int = 1) -> dict:
+           findings: dict | None = None, parallel: int = 1,
+           endpoints_by_file: dict[str, list[dict]] | None = None) -> dict:
     """Review up to max_rules code rules, stopping on budget or repeated failure.
 
     ``memory`` holds earlier verdicts by memory_key: a question already answered for the same
@@ -610,7 +652,7 @@ def triage(groups: list[sdt_to_docx.Group], src_root: Path | None, codex: str, m
     def one(group):
         limit = max_per_endpoint_rule if is_endpoint_rule(group.rule) else max_per_rule
         return review_group(group, run, src_root, codex, model, call, per_call_timeout, limit,
-                            memory, evidence, confirm)
+                            memory, evidence, confirm, endpoints_by_file)
 
     selected = groups[:max_rules]
     if parallel > 1 and len(selected) > 1:
@@ -676,6 +718,7 @@ def main() -> int:
     ap.add_argument("--branch", default="")
     ap.add_argument("--pull-request", default="")
     ap.add_argument("--findings", type=Path, help="SDT findings.json (also supplies scanner evidence for SonarQube)")
+    ap.add_argument("--endpoints", type=Path, help="endpoints.json (optional route protection context; defaults to sibling of --findings when present)")
     ap.add_argument("--src-root", type=Path, required=True)
     ap.add_argument("--codex", default="", help="codex binary (default: $SDT_CODEX_BIN, else codex on PATH)")
     ap.add_argument("--model", default=os.environ.get("SDT_CODEX_MODEL", DEFAULT_MODEL))
@@ -714,6 +757,12 @@ def main() -> int:
     except (OSError, ValueError, KeyError) as exc:
         print(f"sdt_triage_codex: cannot read findings ({exc}): no AI review", file=sys.stderr)
         return 0
+    ep_path = args.endpoints
+    if ep_path is None and args.findings:
+        sibling = args.findings.parent / "endpoints.json"
+        if sibling.is_file():
+            ep_path = sibling
+    endpoints_by_file = sdt_code_context.load_endpoint_context(ep_path)
     groups = sdt_to_docx.merge(found, None)["code"]
     memory_path = args.memory or default_memory_path(args.project_key or "findings", os.environ)
     memory = {} if args.refresh else load_memory(memory_path)
@@ -721,7 +770,7 @@ def main() -> int:
                     budget=args.budget, max_rules=args.max_rules, max_per_rule=args.max_per_rule,
                     max_per_endpoint_rule=args.max_per_endpoint_rule,
                     max_failures=args.max_failures, memory=memory, confirm=args.confirm, findings=findings,
-                    parallel=args.parallel)
+                    parallel=args.parallel, endpoints_by_file=endpoints_by_file)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(redact_tree(report), indent=2) + "\n")
     try:

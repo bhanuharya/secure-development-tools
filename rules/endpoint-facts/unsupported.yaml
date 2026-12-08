@@ -1,0 +1,217 @@
+# Fact rules for web and RPC server frameworks whose routes `sdt endpoints`
+# does not resolve yet. They feed Inventory.Unsupported so the report states
+# clearly which services' routes were not read instead of silently reporting 0
+# routes. Server-side markers only: HTTP and gRPC clients must never match.
+rules:
+  # --- Go ---
+  - id: fact.unsupported.go.gorilla_mux
+    languages: [go]
+    severity: INFO
+    message: Gorilla Mux router in use (not read by sdt endpoints)
+    metadata:
+      fact: unsupported_web
+      label: Gorilla Mux (Go)
+    pattern-regex: '"github\.com/gorilla/mux"'
+
+  - id: fact.unsupported.go.grpc
+    languages: [go]
+    severity: INFO
+    message: Go gRPC server in use (not read by sdt endpoints)
+    metadata:
+      fact: unsupported_web
+      label: gRPC (Go)
+    pattern-regex: '\bgrpc\.NewServer\s*\('
+
+  - id: fact.unsupported.go.graphql
+    languages: [go]
+    severity: INFO
+    message: Go GraphQL server in use (not read by sdt endpoints)
+    metadata:
+      fact: unsupported_web
+      label: GraphQL (Go)
+    pattern-regex: '"(?:github\.com/99designs/gqlgen|github\.com/graphql-go/graphql|github\.com/graph-gophers/graphql-go)'
+
+  - id: fact.unsupported.go.gozero
+    languages: [go]
+    severity: INFO
+    message: go-zero REST server in use (not read by sdt endpoints)
+    metadata:
+      fact: unsupported_web
+      label: go-zero (Go)
+    pattern-regex: '"github\.com/zeromicro/go-zero/rest"'
+
+  # --- Python ---
+  - id: fact.unsupported.py.django
+    languages: [python]
+    severity: INFO
+    message: Django or Django REST Framework in use (not read by sdt endpoints)
+    metadata:
+      fact: unsupported_web
+      label: Django (Python)
+    pattern-regex: '(?m)^\s*(?:from\s+(?:django\.urls|django\.conf\.urls|rest_framework(?:\.[A-Za-z0-9_]+)?)\s+import\b|import\s+(?:django\.urls|rest_framework)\b)'
+
+  - id: fact.unsupported.py.tornado
+    languages: [python]
+    severity: INFO
+    message: Tornado web server in use (not read by sdt endpoints)
+    metadata:
+      fact: unsupported_web
+      label: Tornado (Python)
+    pattern-regex: '(?m)^\s*(?:from\s+tornado\.web\s+import\b|from\s+tornado\s+import\s+[^\n]*\bweb\b|import\s+tornado\.web\b)'
+
+  - id: fact.unsupported.py.aiohttp
+    languages: [python]
+    severity: INFO
+    message: aiohttp web server in use (not read by sdt endpoints)
+    metadata:
+      fact: unsupported_web
+      label: aiohttp (Python)
+    pattern-regex: '(?m)^\s*(?:from\s+aiohttp\s+import\s+[^\n]*\bweb\b|import\s+aiohttp\.web\b)'
+
+  - id: fact.unsupported.py.sanic
+    languages: [python]
+    severity: INFO
+    message: Sanic web server in use (not read by sdt endpoints)
+    metadata:
+      fact: unsupported_web
+      label: Sanic (Python)
+    pattern-regex: '(?m)^\s*(?:from\s+sanic(?:\.[A-Za-z0-9_]+)?\s+import\b|import\s+sanic\b)'
+
+  - id: fact.unsupported.py.grpc
+    languages: [python]
+    severity: INFO
+    message: Python gRPC server in use (not read by sdt endpoints)
+    metadata:
+      fact: unsupported_web
+      label: gRPC (Python)
+    pattern-regex: '\bgrpc(?:\.aio)?\.server\s*\('
+
+  - id: fact.unsupported.py.graphql
+    languages: [python]
+    severity: INFO
+    message: Python GraphQL schema in use (not read by sdt endpoints)
+    metadata:
+      fact: unsupported_web
+      label: GraphQL (Python)
+    pattern-regex: '\b(?:strawberry|graphene)\.Schema\s*\(|\bariadne\.make_executable_schema\s*\('
+
+  # --- JavaScript / TypeScript ---
+  - id: fact.unsupported.js.fastify
+    languages: [javascript, typescript]
+    severity: INFO
+    message: Fastify server in use (not read by sdt endpoints)
+    metadata:
+      fact: unsupported_web
+      label: Fastify (JS/TS)
+    pattern-regex: '(?:from\s+[''"]fastify[''"]|require\s*\(\s*[''"]fastify[''"]\s*\))'
+
+  - id: fact.unsupported.js.koa
+    languages: [javascript, typescript]
+    severity: INFO
+    message: Koa server in use (not read by sdt endpoints)
+    metadata:
+      fact: unsupported_web
+      label: Koa (JS/TS)
+    pattern-regex: '(?:from\s+[''"](?:koa|@koa/router|koa-router)[''"]|require\s*\(\s*[''"](?:koa|@koa/router|koa-router)[''"]\s*\))'
+
+  - id: fact.unsupported.js.hono
+    languages: [javascript, typescript]
+    severity: INFO
+    message: Hono server in use (not read by sdt endpoints)
+    metadata:
+      fact: unsupported_web
+      label: Hono (JS/TS)
+    pattern-regex: '(?:from\s+[''"]hono(?:/[^''"]*)?[''"]|require\s*\(\s*[''"]hono(?:/[^''"]*)?[''"]\s*\))'
+
+  - id: fact.unsupported.js.nextjs_api
+    languages: [javascript, typescript]
+    severity: INFO
+    message: Next.js API route handler in use (not read by sdt endpoints)
+    metadata:
+      fact: unsupported_web
+      label: Next.js API (JS/TS)
+    pattern-regex: '(?:from\s+[''"]next/server[''"]|\bNextApiRequest\b)'
+
+  - id: fact.unsupported.js.graphql
+    languages: [javascript, typescript]
+    severity: INFO
+    message: GraphQL server in use (not read by sdt endpoints)
+    metadata:
+      fact: unsupported_web
+      label: GraphQL (JS/TS)
+    pattern-regex: '(?:from\s+[''"](?:@apollo/server|apollo-server(?:-[a-z]+)?|graphql-yoga)[''"]|require\s*\(\s*[''"](?:@apollo/server|apollo-server(?:-[a-z]+)?|graphql-yoga)[''"]\s*\))'
+
+  # --- Java ---
+  - id: fact.unsupported.java.jaxrs
+    languages: [java]
+    severity: INFO
+    message: JAX-RS / Quarkus / Jersey resource in use (not read by sdt endpoints)
+    metadata:
+      fact: unsupported_web
+      label: JAX-RS (Java)
+    pattern-regex: '(?m)^\s*import\s+(?:jakarta|javax)\.ws\.rs\.(?:Path|\*)\s*;'
+
+  - id: fact.unsupported.java.micronaut
+    languages: [java]
+    severity: INFO
+    message: Micronaut controller in use (not read by sdt endpoints)
+    metadata:
+      fact: unsupported_web
+      label: Micronaut (Java)
+    pattern-regex: '(?m)^\s*import\s+io\.micronaut\.http\.annotation\.'
+
+  - id: fact.unsupported.java.grpc
+    languages: [java]
+    severity: INFO
+    message: Java gRPC server in use (not read by sdt endpoints)
+    metadata:
+      fact: unsupported_web
+      label: gRPC (Java)
+    pattern-regex: '(?:\b(?:ServerBuilder\.forPort|Grpc\.newServerBuilderForPort)\s*\(|@GrpcService\b)'
+
+  - id: fact.unsupported.java.graphql
+    languages: [java]
+    severity: INFO
+    message: Java GraphQL controller in use (not read by sdt endpoints)
+    metadata:
+      fact: unsupported_web
+      label: GraphQL (Java)
+    pattern-regex: '@(?:DgsQuery|DgsMutation|QueryMapping|MutationMapping)\b'
+
+  # --- Kotlin ---
+  - id: fact.unsupported.kt.ktor
+    languages: [kotlin]
+    severity: INFO
+    message: Ktor server in use (not read by sdt endpoints)
+    metadata:
+      fact: unsupported_web
+      label: Ktor (Kotlin)
+    pattern-regex: '(?m)^\s*import\s+io\.ktor\.server\.'
+
+  - id: fact.unsupported.kt.spring
+    languages: [kotlin]
+    severity: INFO
+    message: Spring MVC Kotlin controller in use (not read by sdt endpoints)
+    metadata:
+      fact: unsupported_web
+      label: Spring MVC (Kotlin)
+    pattern-regex: '(?m)^\s*import\s+org\.springframework\.web\.bind\.annotation\.'
+
+  # --- PHP ---
+  - id: fact.unsupported.php.laravel
+    languages: [php]
+    severity: INFO
+    message: Laravel router in use (not read by sdt endpoints)
+    metadata:
+      fact: unsupported_web
+      label: Laravel (PHP)
+    pattern-regex: '(?:use\s+Illuminate\\Support\\Facades\\Route\s*;|\bRoute::(?:get|post|put|patch|delete|any|match|apiResource|resource)\s*\()'
+
+  - id: fact.unsupported.php.symfony
+    languages: [php]
+    severity: INFO
+    message: Symfony router in use (not read by sdt endpoints)
+    metadata:
+      fact: unsupported_web
+      label: Symfony (PHP)
+    pattern-regex: 'use\s+Symfony\\Component\\Routing\\(?:Attribute|Annotation)\\Route\b'

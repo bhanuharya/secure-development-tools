@@ -40,6 +40,7 @@ except ImportError:  # pragma: no cover - stdlib fallback parser handles simple 
     yaml = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sdt_code_context  # noqa: E402
 import sdt_triage_codex  # noqa: E402  (the same Codex call and limits)
 from sdt_advisory import redact  # noqa: E402
 
@@ -168,32 +169,7 @@ def numbered_diff(diff: str) -> tuple[str, set[int], bool]:
 
 def load_endpoint_context(path: Path | None) -> dict[str, list[dict]]:
     """Index resolved HTTP routes from endpoints.json by relative source file path."""
-    if not path or not path.is_file():
-        return {}
-    try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    routes = doc.get("routes") if isinstance(doc, dict) else None
-    if not isinstance(routes, list):
-        return {}
-    by_file: dict[str, list[dict]] = {}
-    for rt in routes:
-        if not isinstance(rt, dict):
-            continue
-        file_path = str(rt.get("file") or "").lstrip("./")
-        if not file_path:
-            continue
-        by_file.setdefault(file_path, []).append({
-            "method": str(rt.get("method") or ""),
-            "path": str(rt.get("externalPath") or rt.get("path") or ""),
-            "protection": str(rt.get("protection") or ""),
-            "roles": [str(r) for r in (rt.get("roles") or []) if isinstance(r, str)],
-            "handler": str(rt.get("handler") or ""),
-            "line": int(rt.get("line") or 0),
-            "upstreamAuth": str(rt.get("upstreamAuth") or ""),
-        })
-    return by_file
+    return sdt_code_context.load_endpoint_context(path)
 
 
 def _parse_invariants_fallback(raw: str) -> list[dict]:
@@ -305,98 +281,20 @@ def match_domain_invariants(invariants: list[dict], path: str) -> list[dict]:
 
 
 def _confined_read(src_root: Path, rel: str) -> str | None:
-    try:
-        root = src_root.resolve()
-        target = (root / rel).resolve()
-        if root not in target.parents or not target.is_file():
-            return None
-        return target.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
+    return sdt_code_context.confined_read(src_root, rel)
 
 
 def _extract_symbol_snippet(text: str, symbol: str, rel_path: str = "", max_lines: int = MAX_CALLEE_LINES) -> str | None:
     """Find a local function/method definition for `symbol` and return up to max_lines."""
-    ext = Path(rel_path).suffix.lower()
-    sym = re.escape(symbol)
-    if ext == ".py":
-        patterns = (re.compile(rf"(?m)^[ \t]*(?:async[ \t]+)?def[ \t]+{sym}\s*\("),)
-    elif ext == ".go":
-        patterns = (re.compile(rf"(?m)^func[ \t]+(?:\([^)]*\)[ \t]+)?{sym}\s*\("),)
-    elif ext in (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"):
-        patterns = (
-            re.compile(rf"(?m)^[ \t]*(?:export[ \t]+)?(?:async[ \t]+)?function[ \t]+{sym}\s*\("),
-            re.compile(rf"(?m)^[ \t]*(?:export[ \t]+)?(?:const|let|var)[ \t]+{sym}\s*=\s*(?:async[ \t]+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>"),
-        )
-    elif ext in (".kt", ".kts"):
-        patterns = (re.compile(rf"(?m)^[ \t]*(?:(?:public|private|protected|internal|override|suspend|inline)[ \t]+)*fun[ \t]+(?:<[^>]+>[ \t]+)?{sym}\s*\("),)
-    else:
-        patterns = (
-            re.compile(rf"(?m)^[ \t]*(?:(?:public|private|protected|static|final|synchronized)[ \t]+)+(?:[\w<>, \[\]?]+[ \t]+)+{sym}\s*\("),
-        )
-    lines = text.splitlines()
-    for pat in patterns:
-        m = pat.search(text)
-        if not m:
-            continue
-        start_line = text[:m.start()].count("\n")
-        end_line = min(len(lines), start_line + max_lines)
-        snippet = "\n".join(f" {n + 1:>5} | {lines[n][:200]}" for n in range(start_line, end_line))
-        return redact(snippet)
-    return None
+    return sdt_code_context.extract_symbol_snippet(text, symbol, rel_path, max_lines=max_lines)
 
 
 def collect_callee_context(src_root: Path | None, rel_path: str, diff_text: str) -> list[tuple[str, str]]:
     """Collect up to MAX_CALLEE_SNIPPETS 1-hop local function definitions referenced by added lines."""
-    if not src_root:
-        return []
     added_lines = [ln[1:] for ln in diff_text.splitlines() if ln.startswith("+") and not ln.startswith("+++")]
-    if not added_lines:
-        return []
-    candidates: list[str] = []
-    seen: set[str] = set()
-    for ln in added_lines:
-        for name in CALL_IDENT.findall(ln):
-            low = name.lower()
-            if low in BORING_CALLS or name in seen:
-                continue
-            seen.add(name)
-            candidates.append(name)
-    if not candidates:
-        return []
-
-    search_files: list[str] = [rel_path]
-    try:
-        root = src_root.resolve()
-        parent = (root / rel_path).resolve().parent
-        ext = Path(rel_path).suffix
-        if parent == root or root in parent.parents:
-            for sib in sorted(parent.iterdir()):
-                if sib.is_file() and sib.suffix == ext:
-                    sib_rel = sib.relative_to(root).as_posix()
-                    if sib_rel != rel_path and reviewable(sib_rel):
-                        search_files.append(sib_rel)
-                        if len(search_files) >= 8:
-                            break
-    except OSError:
-        pass
-
-    file_texts: dict[str, str] = {}
-    for f in search_files:
-        content = _confined_read(src_root, f)
-        if content is not None:
-            file_texts[f] = content
-
-    out: list[tuple[str, str]] = []
-    for sym in candidates:
-        if len(out) >= MAX_CALLEE_SNIPPETS:
-            break
-        for f, content in file_texts.items():
-            snippet = _extract_symbol_snippet(content, sym, f)
-            if snippet:
-                out.append((f"{f} ({sym})", snippet))
-                break
-    return out
+    return sdt_code_context.collect_callee_context_for_lines(
+        src_root, rel_path, added_lines, max_snippets=MAX_CALLEE_SNIPPETS, max_lines=MAX_CALLEE_LINES,
+    )
 
 
 def risk_score(path: str, diff_text: str, routes_by_file: dict[str, list[dict]], invariants: list[dict]) -> int:
